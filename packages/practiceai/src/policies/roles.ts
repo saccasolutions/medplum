@@ -7,6 +7,7 @@
 //  - No role gets `delete` on clinical or financial resources. Retire with status instead (history kept).
 //  - Every writable entry of a lockable clinical type carries the signed-content lock (./lock.ts).
 //  - Binary is create/read only: a Binary referenced by a signed document must never be overwritten.
+//  - Provenance is create/read only, and only for the integration client: who did what cannot be rewritten.
 //  - Memberships using these policies must have `admin: false`. Project admins can $expunge any resource
 //    in the project and rewrite ProjectMembership.accessPolicy, which bypasses AccessPolicies entirely
 //    (see README "Who bypasses AccessPolicy").
@@ -76,6 +77,8 @@ function rw(resourceType: string, extra: Partial<AccessPolicyResource> = {}): Ac
 }
 
 const binaryCreateRead: AccessPolicyResource = { resourceType: 'Binary', interaction: ['create', 'read', 'vread'] };
+/** "Who did it" beside each clinical write (billing PRV-REQ-27): added once, never changed or deleted. */
+const provenanceCreateRead: AccessPolicyResource = { resourceType: 'Provenance', interaction: ['create', ...READ_ONLY] };
 const binaryRead: AccessPolicyResource = { resourceType: 'Binary', interaction: ['read', 'vread'] };
 
 /** Coverage cannot be moved to another patient. (readonlyFields would blank `beneficiary` on create.) */
@@ -219,6 +222,7 @@ function integrationResources(): AccessPolicyResource[] {
     ...WORKFLOW_TYPES.map((t) => rw(t)),
     ...SCHEDULING_TYPES.map((t) => ro(t)),
     ...REFERENCE_TYPES.map((t) => ro(t)),
+    provenanceCreateRead,
     binaryCreateRead,
   ];
 }
@@ -240,7 +244,7 @@ const ROLE_DESCRIPTIONS: Record<PracticeRole, string> = {
   rcm_supervisor: 'Biller permissions plus disposition of AI findings and audit read.',
   practice_admin: 'Practice directory and scheduling; read-only chart; no clinical edits.',
   ai_service: 'Reads permitted resources; writes only Claim drafts, Task, Communication, DetectedIssue.',
-  integration: 'Billing platform server client. Clinical writes only while unsigned; no deletes.',
+  integration: 'Billing platform server client. Clinical writes only while unsigned; Provenance is added, never changed; no deletes.',
 };
 
 /**

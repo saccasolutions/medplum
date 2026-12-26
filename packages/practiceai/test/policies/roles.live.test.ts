@@ -368,6 +368,25 @@ describe.skipIf(!LIVE)('Role access policies (live server)', () => {
     });
   });
 
+  test('only the integration client writes Provenance; no other role adds, changes or deletes it', async () => {
+    const provenance = {
+      resourceType: 'Provenance' as const,
+      target: [{ reference: `Patient/${patientId}` }],
+      recorded: '2026-09-01T10:00:00.000Z',
+      agent: [{ who: { reference: pRef } }],
+    };
+    const { integration, ...others } = fx.a.actors;
+    const made = await integration.create(provenance);
+    expectAllowed(made, 'integration creates Provenance');
+    for (const [name, actor] of Object.entries(others)) {
+      expectForbidden(await actor.create(provenance), `${name} creates Provenance`);
+    }
+    for (const [name, actor] of Object.entries(fx.a.actors)) {
+      expectForbidden(await actor.update({ ...made.body, recorded: '2020-01-01T00:00:00Z' }), `${name} PUT Provenance`);
+      expectForbidden(await actor.delete(`Provenance/${made.body.id}`), `${name} DELETE Provenance`);
+    }
+  });
+
   describe('integration client (billing platform)', () => {
     test('intake, notes, claims; no deletes; no admin resources', async () => {
       const { integration } = fx.a.actors;

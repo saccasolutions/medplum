@@ -89,6 +89,16 @@ describe('policy structure', () => {
     }
   });
 
+  test('Provenance: the integration client adds and reads it, nobody changes or deletes it', () => {
+    for (const [role, p] of Object.entries(policies)) {
+      const entries = (p.resource ?? []).filter((r) => r.resourceType === 'Provenance');
+      expect(
+        entries.map((r) => r.interaction),
+        role
+      ).toEqual(role === 'integration' ? [['create', 'read', 'vread', 'search', 'history']] : []);
+    }
+  });
+
   test('every writable entry of a lockable type carries the lock constraint', () => {
     for (const [role, p] of Object.entries(policies)) {
       for (const r of p.resource ?? []) {
