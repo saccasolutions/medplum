@@ -297,6 +297,8 @@ files stay in the server's binary storage; no practice role can read them.
 1. The server needs no new build: nothing outside this package changed.
 2. **Before** the billing app that writes `Provenance` is deployed, provision every existing practice again. That puts the new
    `integration` policy in place; without it every note save, signature, addendum and intake is refused (`403`).
+   The same goes for the policy that books: a practice provisioned before it is refused every booking, check-in and
+   appointment import.
    `cli.ts provision --name "<its name>" --org <its id> --no-content` for each practice: expect `updated
    access-policy:integration`, everything else `unchanged`, no secret printed. Give the exact current name (another one
    renames the project).

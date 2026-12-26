@@ -99,6 +99,15 @@ describe('policy structure', () => {
     }
   });
 
+  test('scheduling: the integration client writes appointments only, and deletes none', () => {
+    const entries = (integ.resource ?? []).filter((r) => ['Appointment', 'Schedule', 'Slot'].includes(r.resourceType));
+    expect(Object.fromEntries(entries.map((r) => [r.resourceType, r.interaction]))).toEqual({
+      Appointment: ['create', 'read', 'vread', 'update', 'search', 'history'],
+      Schedule: ['read', 'vread', 'search', 'history'],
+      Slot: ['read', 'vread', 'search', 'history'],
+    });
+  });
+
   test('every writable entry of a lockable type carries the lock constraint', () => {
     for (const [role, p] of Object.entries(policies)) {
       for (const r of p.resource ?? []) {

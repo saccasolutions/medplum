@@ -1,6 +1,6 @@
 // Per-role allowed / denied operations against the REAL server (plan §6.1).
 
-import type { Claim, Encounter } from '@medplum/fhirtypes';
+import type { Appointment, Claim, Encounter } from '@medplum/fhirtypes';
 import type { Fixture, NoteSet, SignedNote } from './fixture';
 import { addendum, draftEncounter, setupFixture, signNote, writeDraftNote } from './fixture';
 import { LIVE, expectAllowed, expectForbidden, expectStatus } from './harness';
@@ -410,6 +410,91 @@ describe.skipIf(!LIVE)('Role access policies (live server)', () => {
         'create Subscription'
       );
       expectForbidden(await integration.get('ProjectMembership?_count=1'), 'read ProjectMembership');
+    });
+
+    const visit = (patient: string, practitioner: string): Appointment => ({
+      resourceType: 'Appointment',
+      status: 'booked',
+      start: '2026-10-02T16:00:00.000Z',
+      end: '2026-10-02T16:45:00.000Z',
+      participant: [
+        { actor: { reference: patient }, status: 'accepted' },
+        { actor: { reference: practitioner }, status: 'accepted' },
+      ],
+    });
+
+    test('books, checks in and cancels an appointment; never deletes it', async () => {
+      const { integration } = fx.a.actors;
+      const booked = await integration.create(visit(`Patient/${patientId}`, pRef));
+      expectStatus(booked, 201, 'create Appointment');
+      const path = `Appointment/${booked.body.id}`;
+      expectStatus(await integration.update({ ...booked.body, status: 'arrived' }), 200, 'check in (PUT)');
+      const patched = await integration.patch(path, [{ op: 'replace', path: '/status', value: 'cancelled' }]);
+      expectStatus(patched, 200, 'cancel (PATCH)');
+      const inBundle = await integration.transaction([
+        { resource: visit(`Patient/${patientId}`, pRef), request: { method: 'POST', url: 'Appointment' } },
+      ]);
+      expectStatus(inBundle, 200, 'book in a transaction');
+      expect(inBundle.body.entry[0].response.status).toBe('201');
+
+      expectForbidden(await integration.delete(path), 'DELETE Appointment');
+      const deleteInBundle = await integration.transaction([{ request: { method: 'DELETE', url: path } }]);
+      expect(deleteInBundle.body.entry?.[0]?.response?.status ?? String(deleteInBundle.status)).toBe('403');
+      const kept = await integration.get(path);
+      expectAllowed(kept, 'read Appointment');
+      expect(kept.body.status).toBe('cancelled');
+      expect((await integration.get(`${path}/_history`)).body.entry).toHaveLength(3);
+    });
+
+    test('Schedule and Slot stay read only', async () => {
+      const { integration } = fx.a.actors;
+      expectAllowed(await integration.get('Schedule?_count=1'), 'search Schedule');
+      expectAllowed(await integration.get('Slot?_count=1'), 'search Slot');
+      expectForbidden(
+        await integration.create({ resourceType: 'Schedule', actor: [{ reference: pRef }] }),
+        'create Schedule'
+      );
+      expectForbidden(
+        await integration.create({
+          resourceType: 'Slot',
+          schedule: { display: 'Synthetic' },
+          status: 'free',
+          start: '2026-10-02T16:00:00.000Z',
+          end: '2026-10-02T16:45:00.000Z',
+        }),
+        'create Slot'
+      );
+    });
+
+    test("another practice's appointment is out of reach", async () => {
+      const { integration } = fx.a.actors;
+      const theirs = fx.b.actors.integration;
+      const pB = `Patient/${fx.b.patient.id}`;
+      const booked = await theirs.create(visit(pB, fx.b.practitioner.reference as string));
+      expectStatus(booked, 201, 'B books its own appointment');
+      const path = `Appointment/${booked.body.id}`;
+      expectStatus(await integration.get(path), 404, 'A reads it');
+      expectStatus(await integration.get(`${path}/_history`), 404, 'A reads its history');
+      const found = await integration.get(`Appointment?_id=${booked.body.id}`);
+      expectAllowed(found, 'A searches it');
+      expect(found.body.entry ?? []).toHaveLength(0);
+      expectStatus(await integration.update({ ...booked.body, status: 'cancelled' }), [403, 404], 'A changes it');
+      const op = [{ op: 'replace', path: '/status', value: 'cancelled' }];
+      expectStatus(await integration.patch(path, op), [403, 404], 'A patches it');
+      expectStatus(await integration.delete(path), [403, 404], 'A deletes it');
+      // Written into B's project from A: it lands in A, whatever the body says.
+      const aimed = await integration.create({
+        ...visit(`Patient/${patientId}`, pRef),
+        meta: { project: fx.b.projectId },
+      });
+      if (aimed.status === 201) {
+        expectStatus(await theirs.get(`Appointment/${aimed.body.id}`), 404, 'B does not see it');
+      } else {
+        expectForbidden(aimed, 'create into B');
+      }
+      const kept = await theirs.get(path);
+      expectAllowed(kept, 'B still reads it');
+      expect(kept.body).toEqual(booked.body);
     });
   });
 });

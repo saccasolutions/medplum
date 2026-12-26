@@ -220,7 +220,10 @@ function integrationResources(): AccessPolicyResource[] {
     ...CLINICAL_NOTE_TYPES.map((t) => lockedEntry(t)),
     ...FINANCIAL_TYPES.map((t) => rw(t)),
     ...WORKFLOW_TYPES.map((t) => rw(t)),
-    ...SCHEDULING_TYPES.map((t) => ro(t)),
+    // Booking, check-in and the appointment import. The app has no Schedule or Slot of its own, so those stay read only.
+    rw('Appointment'),
+    ro('Schedule'),
+    ro('Slot'),
     ...REFERENCE_TYPES.map((t) => ro(t)),
     provenanceCreateRead,
     binaryCreateRead,
@@ -244,7 +247,8 @@ const ROLE_DESCRIPTIONS: Record<PracticeRole, string> = {
   rcm_supervisor: 'Biller permissions plus disposition of AI findings and audit read.',
   practice_admin: 'Practice directory and scheduling; read-only chart; no clinical edits.',
   ai_service: 'Reads permitted resources; writes only Claim drafts, Task, Communication, DetectedIssue.',
-  integration: 'Billing platform server client. Clinical writes only while unsigned; Provenance is added, never changed; no deletes.',
+  integration:
+    'Billing platform server client. Clinical writes only while unsigned; books and changes appointments; Provenance is added, never changed; no deletes.',
 };
 
 /**
