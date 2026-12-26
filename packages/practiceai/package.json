@@ -5,7 +5,17 @@
   "description": "PracticeAI RCM platform: local dev stack, project/role setup, and access-policy tooling for the Medplum fork",
   "license": "Apache-2.0",
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
+    "build:lib": "bash scripts/build-lib.sh",
     "dev:up": "bash scripts/dev-up.sh",
     "dev:down": "bash scripts/dev-down.sh",
     "smoke": "tsx scripts/smoke.ts",

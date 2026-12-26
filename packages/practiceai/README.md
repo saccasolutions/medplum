@@ -37,7 +37,8 @@ packages/practiceai/
   README.md                this file
   .env.example             compose overrides (copy to .env, gitignored)
   src/policies/            role AccessPolicies + signed-content lock (details: src/policies/README.md)
-  src/provisioning/        provisionPractice, MEDPLUM_PROJECTS output, OneTimeSecret
+  src/index.ts             the library (policies + provisioning); see Library
+  src/provisioning/        provisionPractice; the provisioning client's later calls (secret, tokens, logins, lock, export)
   src/content/             PT Questionnaire, CodeSystem/ValueSets
   src/cli.ts               provisioning / content CLI
   scripts/dev-up.sh        start pg + redis + server (idempotent); dev-down.sh stops them
@@ -45,6 +46,7 @@ packages/practiceai/
   scripts/smoke.ts         health + password login + client_credentials smoke test
   scripts/server-test.sh   run packages/server vitest against medplum_test
   scripts/provision-e2e.ts provision a synthetic PT practice + provider/admin logins (fixture for live tests / compose)
+  scripts/build-lib.sh     pack src/ as an installable library (dist/, gitignored)
   scripts/billing-live-test.sh   provision + run the billing repo's live gateway suite
   scripts/compose-provision.sh   entry point of the compose provisioning job
   scripts/docker-build.sh  build the server/app tarballs the upstream Dockerfiles need, then docker compose build
@@ -192,7 +194,10 @@ Live suites need a super admin client: `MEDPLUM_ADMIN_CLIENT_ID`/`MEDPLUM_ADMIN_
 `.run/dev-client.json` written by `scripts/smoke.ts`. Each run provisions new synthetic projects
 in the dev database (left in place for inspection).
 
-Last results on the patched dev server (2026-09-29, server guard incl. Binary / logical-reference fixes, freshly
+Last results (2026-12-26, this package's library changes, server unchanged): with `MEDPLUM_BASE_URL` 176 passed (16 files);
+server guard tests 118 passed (2 files).
+
+Earlier, on the patched dev server (2026-09-29, server guard incl. Binary / logical-reference fixes, freshly
 rebuilt with `MEDPLUM_BUILD=1`): offline `npm test` 59 passed / 76 skipped; with `MEDPLUM_BASE_URL` 135 passed
 (14 files); policies live config 56 passed (5 files).
 
@@ -206,18 +211,25 @@ Code: `src/provisioning/` (`provisionPractice`), CLI: `src/cli.ts`. It runs as a
 | `Project` | `identifier` = `https://practiceai.example/fhir/sid/organization-id` \| billing org UUID | `strictMode: true`, `features` ⊇ `transaction-bundles`, `systemSetting` ⊇ `practiceai-signed-lock = true` (turns on the server guard; drift is repaired, other settings kept). Renaming the practice updates `name`. |
 | `Organization` (practice) | same identifier, inside the project | Adds the group NPI (`http://hl7.org/fhir/sid/us-npi`) when given, plus NUCC taxonomy. |
 | `AccessPolicy` x7 | `name:exact` inside the project | From `src/policies` (`buildPracticePolicies`): provider, front_office, biller, rcm_supervisor, practice_admin, ai_service, integration. Drift is overwritten. |
-| `ClientApplication` "PracticeAI Billing Integration" | `name:exact` inside the project | Membership bound to the **integration** policy. This is the billing app's `MEDPLUM_PROJECTS` client. |
-| `ClientApplication` "PracticeAI AI Service" | `name:exact` inside the project | Membership bound to the **ai_service** policy. Its secret is never output (issue/rotate it in the Medplum admin UI when the AI worker gets its own identity). |
+| `ClientApplication` "PracticeAI Billing Integration" | `name:exact` inside the project | Membership bound to the **integration** policy. This is the billing app's client. Its secret is the supplied one (`integrationSecret`) or made by the server. |
+| `ClientApplication` "PracticeAI AI Service" (only with `aiServiceClient: true`) | `name:exact` inside the project | Membership bound to the **ai_service** policy. Its secret is never output (issue/rotate it in the Medplum admin UI when the AI worker gets its own identity). |
 | `Practitioner` per provider | `identifier` = NPI (check digit validated) | Name/active converge; other fields edited later are kept. |
-| `Practitioner` for the practice admin | `identifier` = `.../sid/provisioned-user` \| `practice-admin:<email>` | |
-| `ProjectMembership` (admin, providers with e-mail) | project + profile | Created with `POST /admin/projects/:id/invite` (project-scoped user, no e-mail sent by default). Always `admin: false`: Medplum project admins bypass AccessPolicies (see `src/policies/roles.ts`). |
+| `Practitioner` for the practice admin (only with `personMemberships: true`) | `identifier` = `.../sid/provisioned-user` \| `practice-admin:<email>` | |
+| `ProjectMembership` (admin, providers with e-mail; only with `personMemberships: true`) | project + profile | A membership that was made inactive stays inactive. Created with `POST /admin/projects/:id/invite` (project-scoped user, no e-mail sent by default). Always `admin: false`: Medplum project admins bypass AccessPolicies (see `src/policies/roles.ts`). |
 | PT content | `url` + `version` inside the project | Conditional create (`If-None-Exist: url=..&version=..&_project=..`). Never updated in place; bump the version to publish a change. |
+
+By default nobody gets a Medplum login and there is no AI service client (billing PRV-REQ-26); the seven policies are
+installed either way. `scripts/provision-e2e.ts` and the live tests that act as people turn both options on. A run without
+the options leaves existing logins and an existing AI client as they are.
 
 Every write sets `meta.project` to the practice project, so nothing lands in the Super Admin project.
 Re-running with the same input writes nothing and returns the same ids (verified live). Ambiguous
 state (two resources matching one key) stops the run with an error instead of guessing.
 
-**Secrets.** The integration client secret is returned **once**, when the client is created (or
+**Secrets.** With `integrationSecret` the caller supplies the integration client's secret (at least 32 URL-safe
+characters, a string or an object with `reveal()`): it is never returned, logged or put in an error; the same value again
+changes nothing, and another value is refused before anything is written unless `rotateIntegrationSecret` is set too.
+Without it the secret is made by the server and returned **once**, when the client is created (or
 rotated with `--rotate-secret`, which keeps the previous secret valid as `retiringSecret` until the
 next rotation). It is wrapped in `OneTimeSecret`, which prints `[redacted one-time secret]` in
 `JSON.stringify`, `console.log`/`util.inspect` and string conversion; call `.reveal()` exactly where
@@ -237,6 +249,64 @@ After provisioning, the billing side also sets `organizations.medplum_project_id
 provider membership to the `Practitioner/<id>` printed in `result.providers` (billing runbook
 `docs/runbooks/medplum-setup.md` §1).
 
+### Library
+
+`src/index.ts` exports everything below. It is a library, not an HTTP job: the billing app has no code that calls a job,
+it already holds a super admin client of its own. The library needs `@medplum/core` (5.1.42 or later 5.1) and Node 22 only.
+
+```bash
+bash packages/practiceai/scripts/build-lib.sh     # packages/practiceai/dist/practiceai-medplum-setup-0.0.0.tgz (ES module + types)
+npm install <path to the .tgz>                    # in the other repository; nothing is published to a registry
+```
+
+Every function takes a `MedplumClient` signed in as the provisioning client (a super admin `ClientApplication`) and one
+practice's project. It refuses the Super Admin project, a project that provisioning did not make, and a client of another
+project. Repeating a call is safe.
+
+| Need (billing spec) | Call | What it does |
+| --- | --- | --- |
+| Create or repair a practice with our own secret (PRV-REQ-38 step 3) | `provisionPractice(admin, { practiceName, organizationId, providers? }, { integrationSecret })` | Keyed by practice id; run one at a time per practice. Ids in `result.projectId`, `result.integration.clientId`. |
+| New secret, old one keeps working (PRV-REQ-15 `apply`) | `rotateIntegrationSecret(admin, { projectId, clientId }, secret)` | `secret` = the new one, `retiringSecret` = the current one. |
+| Old secret stops working (PRV-REQ-15 `retire`) | `clearRetiringSecret(admin, { projectId, clientId })` | Refuses **new** logins only: tokens already issued live on (one hour by default). |
+| Both values at once | `setIntegrationSecrets(admin, ref, { secret, retiringSecret })` | `retiringSecret: null` clears it. |
+| End every token of the integration client (PRV-REQ-16) | `revokeIntegrationTokens(admin, { projectId, clientId })` | See below. Clear the retiring secret first. |
+| Turn off people's logins (PRV-REQ-28) | `deactivatePersonMemberships(admin, projectId)`, `listPersonMemberships` | `active: false`, which also refuses the tokens they hold. Nothing is deleted, Practitioners stay. |
+| Is the signed-content lock on? (PRV-REQ-11) | `readSignedLock(admin, projectId)` | The project's `practiceai-signed-lock` system setting. |
+| Export one practice's record (PRV-REQ-63) | `exportRecord(admin, projectId)`, or `startRecordExport` + `readRecordExport` | See below. |
+
+**Ending tokens.** The server keeps the `Login` of a client-credentials sign-in in Redis only, so it cannot be found by
+search: marking the client's `Login` resources as revoked finds none and ends nothing. What the server does check on every
+request is the Login's `ProjectMembership`. `revokeIntegrationTokens` gives the client a new membership with the same policy
+and makes the one all earlier tokens hang on inactive; it stays in the project as "Ended: ClientApplication/<id>". From then on
+those tokens are answered `401`, and the next login works, with no moment in between where it would not. No server code is
+changed for this. What it does not end: a request the server is already working on, and signed file URLs handed out before
+(they carry no token and expire after an hour). `cli.ts revoke-tokens --project <id> --client <id>` does the same by hand.
+
+**Export.** Never call `$export` with the provisioning client itself: a super admin may search every project, so the server
+writes **all practices** into one file (`library.live.test.ts` shows it). `exportRecord` runs it on behalf of a membership of
+that one project, made on first use ("PracticeAI Record Export (no sign-in)": inactive, its client `off` and without a
+secret, a policy that only reads). The files are NDJSON, one per resource type, behind signed URLs that work without a
+token for an hour: treat a URL like the record itself. Not in it, because the server leaves them out: `AuditEvent`,
+`CodeSystem`, `ValueSet` and the content of `Binary` (documents stored as files; the attachments name them). Left out on
+purpose: accounts, clients, policies, subscriptions. The server runs the export in the process that took the request and
+does not record a failure: a job that is not done in time (15 minutes, `timeoutMs`) has failed, start another. The finished
+files stay in the server's binary storage; no practice role can read them.
+
+### What to do on staging
+
+1. The server needs no new build: nothing outside this package changed.
+2. **Before** the billing app that writes `Provenance` is deployed, provision every existing practice again. That puts the new
+   `integration` policy in place; without it every note save, signature, addendum and intake is refused (`403`).
+   `cli.ts provision --name "<its name>" --org <its id> --no-content` for each practice: expect `updated
+   access-policy:integration`, everything else `unchanged`, no secret printed. Give the exact current name (another one
+   renames the project).
+3. Turn off the direct logins of projects made before: **Check Medplum logins**, **Turn off Medplum logins** in the billing
+   app, or `deactivatePersonMemberships`.
+4. After an emergency change of the secret, until the billing app ends tokens the way described above: `cli.ts revoke-tokens`.
+   Otherwise a token issued before stays valid until it expires, one hour after it was issued.
+5. New practices: the billing app calls `provisionPractice` with its own secret. By hand: `--secret-stdin`, with the value
+   piped in, never typed as an argument.
+
 ### CLI
 
 ```bash
@@ -247,18 +317,18 @@ export MEDPLUM_ADMIN_CLIENT_SECRET=$(node -p 'require("./packages/practiceai/.ru
 
 npx tsx packages/practiceai/src/cli.ts provision \
   --name "Synthetic PT Clinic" --org 3b0f6f0e-8a57-4a39-9a55-2f2d8d5d0c11 \
-  --admin-email admin@synthetic-pt.example \
   --provider 'npi=1234567893,first=Pat,last=Synthetic,email=pat@synthetic-pt.example,suffix=DPT' \
   --dry-run            # read-only: prints would-create / would-update, writes nothing
 
 # options: --providers-file <json array of {npi,firstName,lastName,email?,suffix?,taxonomy?}>
-#          --group-npi <npi> --admin-first/--admin-last --rotate-secret --send-invites
-#          --user-scope project|server (default project) --no-content
+#          --group-npi <npi> --secret-stdin --rotate-secret --no-content --with-ai-service
+#          --with-person-logins --admin-email <e-mail> [--admin-first/--admin-last --send-invites --user-scope project|server]
+npx tsx packages/practiceai/src/cli.ts revoke-tokens --project <id> --client <id>   # ends the integration client's tokens
 npx tsx packages/practiceai/src/cli.ts content    # print the PT content as a FHIR Bundle
 ```
 
 Progress goes to stderr; stdout is one JSON document `{ result, MEDPLUM_PROJECTS[, warning] }`.
-`MEDPLUM_PROJECTS.<org>.clientSecret` is the real secret only on the run that issued it, with a
+`MEDPLUM_PROJECTS.<org>.clientSecret` is the real secret only on the run that issued it (a supplied one is not printed), with a
 warning on stderr and in `warning`. Put it straight into the secret store (e.g. Vercel env); do
 not paste it into tickets or commit it. `MEDPLUM_GATEWAY_BASE_URL` overrides the `baseUrl` written
 into the entry (e.g. the public URL when provisioning over an internal address).
@@ -270,7 +340,7 @@ Documented procedure until it is automated (keep clinical history: never `$expun
 1. **Suspend**: remove the org from the billing app's `MEDPLUM_PROJECTS` (the gateway then denies
    all clinical access), set both ClientApplications to `status: 'off'` (or rotate their secrets
    without distributing them), and set every practice ProjectMembership `active: false`.
-2. **Offboard**: run a project `$export` (billing runbook `backup-restore.md` §3) and hand it over
+2. **Offboard**: run `exportRecord` ([Library](#library)) and hand it over
    per the contract; keep the project read-only for the retention period.
 3. **Delete** only after the retention period, as a separate reviewed super-admin operation.
 
@@ -333,8 +403,14 @@ Crash safety: `test/provisioning/crash.test.ts` (in-memory) and `crash.live.test
 make the N-th write throw for every N, rerun provisioning, and require exactly the resources of a clean
 run (no duplicate Project / Organization / policies / clients / memberships) followed by a no-op run.
 A ClientApplication left without a membership (the server's client endpoint is not transactional) is
-repaired with a fresh secret. If a run dies after the integration client was created but before its
+repaired with a fresh secret (the supplied one, when there is one). If a run dies after the integration client was created but before its
 output was stored, the one-time secret is lost: rerun with `--rotate-secret`.
+A supplied secret is not lost: rerun with the same one.
+
+`test/provisioning/project-admin.test.ts` (in-memory) and `library.live.test.ts` (real server) cover the calls under
+[Library](#library): a token issued before is refused, another practice's is not; no request fails while tokens are ended
+under load; calls at the same time leave one membership; the export holds one practice; a practice's own client can make none
+of the calls; the supplied secret is not in the server log.
 
 ## Access policies and the signed-content lock
 
@@ -344,7 +420,8 @@ Provisioning installs 7 AccessPolicies per practice project: `provider`, `front_
 
 - **Explicit allow lists, no `'*'`.** Anything not listed is denied, including AccessPolicy,
   ClientApplication, Bot, Subscription and ProjectMembership. No role can delete clinical or financial
-  resources (the app retires lines as `entered-in-error`). Binary is create/read only.
+  resources (the app retires lines as `entered-in-error`). Binary is create/read only. `Provenance` (who did it, billing
+  PRV-REQ-27) is create/read only and only for the `integration` client: it can never be changed or deleted.
 - **Biller / RCM supervisor** read the chart but cannot write any clinical type (plan §6.1 "biller
   cannot alter signed documentation"). **AI service** reads clinical/coverage data (Patient photo,
   telecom and contact hidden) and writes only `Claim` with `status = 'draft'`, Task, Communication,
