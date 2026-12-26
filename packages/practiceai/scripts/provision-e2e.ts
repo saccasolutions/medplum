@@ -32,7 +32,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { provisionPractice, toMedplumProjects } from '../src/provisioning';
-import type { MedplumProjectEnv, ProvisionResult } from '../src/provisioning';
+import type { MedplumProjectEnv, ProvisionOptions, ProvisionResult } from '../src/provisioning';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const runDir = resolve(here, '..', '.run');
@@ -169,7 +169,9 @@ export async function provisionE2ePractice(opts: {
     providers: [{ ...E2E_PROVIDER, email: providerEmail }],
   };
   const gatewayBaseUrl = opts.gatewayBaseUrl ?? opts.baseUrl;
-  let result: ProvisionResult = await provisionPractice(admin, input, { baseUrl: gatewayBaseUrl, onAction: (a) => log(`${a.step}: ${a.status}${a.reference ? ` ${a.reference}` : ''}`) });
+  // The live suites log in as people and as the AI service; a real practice gets neither (provisionPractice's default).
+  const options: ProvisionOptions = { baseUrl: gatewayBaseUrl, personMemberships: true, aiServiceClient: true };
+  let result: ProvisionResult = await provisionPractice(admin, input, { ...options, onAction: (a) => log(`${a.step}: ${a.status}${a.reference ? ` ${a.reference}` : ''}`) });
   let entry = result.integration.clientSecret ? toMedplumProjects(result, { revealSecret: true })[opts.organizationId] : undefined;
   if (!entry) {
     const prior = opts.previous?.organizationId === opts.organizationId ? opts.previous.MEDPLUM_PROJECTS[opts.organizationId] : undefined;
@@ -178,7 +180,7 @@ export async function provisionE2ePractice(opts: {
       entry = { ...prior, baseUrl: gatewayBaseUrl };
     } else {
       log('no usable stored secret for this practice: rotating the integration secret');
-      result = await provisionPractice(admin, input, { baseUrl: gatewayBaseUrl, rotateIntegrationSecret: true });
+      result = await provisionPractice(admin, input, { ...options, rotateIntegrationSecret: true });
       entry = toMedplumProjects(result, { revealSecret: true })[opts.organizationId];
     }
   }

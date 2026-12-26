@@ -11,10 +11,12 @@ import {
   ProvisioningError,
   ProvisioningInputError,
   SECRET_NOT_REISSUED,
+  SECRET_SUPPLIED,
   buildPracticeOrganization,
   buildProject,
   buildProviderPractitioner,
   canonical,
+  deactivatePersonMemberships,
   isValidNpi,
   mergeIdentifiers,
   mergeMedplumProjects,
@@ -23,10 +25,14 @@ import {
   provisionPractice,
   toMedplumProjects,
 } from '../../src/provisioning';
-import type { ProvisionPracticeInput } from '../../src/provisioning';
+import type { ProvisionOptions, ProvisionPracticeInput } from '../../src/provisioning';
 import { FakeAdmin } from './fake-admin';
 
 const ORG = '3b0f6f0e-8a57-4a39-9a55-2f2d8d5d0c11';
+/** Logins for people and the AI service client: off by default, on in these tests. */
+const FULL: ProvisionOptions = { personMemberships: true, aiServiceClient: true };
+const SUPPLIED_A = 'synthetic-supplied-secret-a-0000000000001';
+const SUPPLIED_B = 'synthetic-supplied-secret-b-0000000000001';
 const NPI_A = npiWithCheckDigit('123456789');
 const NPI_B = npiWithCheckDigit('987654321');
 
@@ -175,7 +181,7 @@ describe('one-time secret', () => {
 describe('provisionPractice (in-memory admin)', () => {
   test('creates the practice, binds policies, and loads content', async () => {
     const fake = new FakeAdmin();
-    const r = await provisionPractice(fake.client(), input());
+    const r = await provisionPractice(fake.client(), input(), FULL);
     expect(r.projectId).toBeTruthy();
     const project = fake.all('Project')[0];
     expect(project?.id).toBe(r.projectId);
@@ -217,9 +223,9 @@ describe('provisionPractice (in-memory admin)', () => {
 
   test('re-running converges: same ids, no writes, no new secret', async () => {
     const fake = new FakeAdmin();
-    const first = await provisionPractice(fake.client(), input());
+    const first = await provisionPractice(fake.client(), input(), FULL);
     const writes = fake.writes;
-    const second = await provisionPractice(fake.client(), input());
+    const second = await provisionPractice(fake.client(), input(), FULL);
     expect(fake.writes).toBe(writes);
     expect(second.actions.every((a) => a.status === 'unchanged')).toBe(true);
     for (const key of ['projectId', 'practiceOrganizationId', 'accessPolicies', 'aiService', 'admin', 'providers', 'content'] as const) {
@@ -236,13 +242,13 @@ describe('provisionPractice (in-memory admin)', () => {
 
   test('re-running repairs drift (policy content, membership binding, renamed practice)', async () => {
     const fake = new FakeAdmin();
-    const first = await provisionPractice(fake.client(), input());
+    const first = await provisionPractice(fake.client(), input(), FULL);
     const policy = fake.store.get(`AccessPolicy/${first.accessPolicies.biller}`) as AccessPolicy & { id: string };
     fake.store.set(`AccessPolicy/${policy.id}`, { ...policy, resource: [{ resourceType: '*' }] } as AccessPolicy & { id: string });
     const m = fake.search('ProjectMembership', { user: `ClientApplication/${first.integration.clientId}` })[0] as ProjectMembership & { id: string };
     fake.store.set(`ProjectMembership/${m.id}`, { ...m, accessPolicy: { reference: `AccessPolicy/${first.accessPolicies.biller}` } });
 
-    const second = await provisionPractice(fake.client(), input({ practiceName: 'Synthetic PT Clinic (renamed)' }));
+    const second = await provisionPractice(fake.client(), input({ practiceName: 'Synthetic PT Clinic (renamed)' }), FULL);
     const updated = second.actions.filter((a) => a.status === 'updated').map((a) => a.step);
     expect(updated).toEqual(expect.arrayContaining(['project', 'organization', 'access-policy:biller', 'integration-client:membership']));
     expect((fake.store.get(`AccessPolicy/${policy.id}`) as AccessPolicy).resource).not.toContainEqual({ resourceType: '*' });
@@ -254,18 +260,92 @@ describe('provisionPractice (in-memory admin)', () => {
 
   test('rotation issues a new secret and keeps the old one as retiringSecret', async () => {
     const fake = new FakeAdmin();
-    const first = await provisionPractice(fake.client(), input());
-    const rotated = await provisionPractice(fake.client(), input(), { rotateIntegrationSecret: true });
+    const first = await provisionPractice(fake.client(), input(), FULL);
+    const rotated = await provisionPractice(fake.client(), input(), { ...FULL, rotateIntegrationSecret: true });
     const client = fake.store.get(`ClientApplication/${first.integration.clientId}`) as { secret?: string; retiringSecret?: string };
     expect(rotated.integration.clientSecret?.reveal()).toBe(client.secret);
     expect(client.retiringSecret).toBe(first.integration.clientSecret?.reveal());
     expect(JSON.stringify(rotated.actions)).not.toContain(client.secret as string);
   });
 
+  test('by default nobody gets a login and no AI service client is made; the policies are all there', async () => {
+    const fake = new FakeAdmin();
+    const r = await provisionPractice(fake.client(), { practiceName: 'Synthetic PT Clinic', organizationId: ORG, providers: input().providers });
+    expect(fake.all('ClientApplication').map((c) => (c as { name?: string }).name)).toEqual([INTEGRATION_CLIENT_NAME]);
+    expect(fake.all('User')).toEqual([]);
+    expect((fake.all('ProjectMembership') as ProjectMembership[]).map((m) => m.user?.reference)).toEqual([`ClientApplication/${r.integration.clientId}`]);
+    expect(Object.keys(r.accessPolicies).sort()).toEqual([...PRACTICE_ROLES].sort());
+    expect(r.aiService).toEqual({ clientId: null });
+    expect(r.admin).toEqual({ email: null, practitionerId: null, membershipId: null });
+    // The providers are in the directory (they sign notes), without a login; the admin's e-mail alone makes nothing.
+    expect(r.providers.every((p) => p.practitionerId !== null && p.membershipId === null)).toBe(true);
+    const settled = fake.writes;
+    await provisionPractice(fake.client(), input());
+    expect(fake.writes).toBe(settled);
+    await expect(provisionPractice(fake.client(), { practiceName: 'x', organizationId: ORG }, { personMemberships: true })).rejects.toThrow(/adminEmail/);
+  });
+
+  test('a login that was turned off stays off, whichever way the practice is provisioned again', async () => {
+    const fake = new FakeAdmin();
+    const r = await provisionPractice(fake.client(), input(), FULL);
+    const people = await deactivatePersonMemberships(fake.client(), r.projectId as string);
+    expect(people.deactivated).toHaveLength(2);
+    const settled = fake.writes;
+    await provisionPractice(fake.client(), input());
+    await provisionPractice(fake.client(), input(), FULL);
+    expect(fake.writes).toBe(settled);
+    expect((await deactivatePersonMemberships(fake.client(), r.projectId as string)).alreadyInactive).toHaveLength(2);
+  });
+
+  test('a supplied secret is used and never handed back; the same one again changes nothing, another one is refused first', async () => {
+    const fake = new FakeAdmin();
+    const seen: unknown[] = [];
+    const first = await provisionPractice(fake.client(), input(), { integrationSecret: { reveal: () => SUPPLIED_A }, onAction: (a) => seen.push(a) });
+    const client = () => fake.store.get(`ClientApplication/${first.integration.clientId}`) as { secret?: string; retiringSecret?: string };
+    expect(client().secret).toBe(SUPPLIED_A);
+    expect(first.integration).toEqual({ clientId: first.integration.clientId, clientSecret: null, secretSupplied: true });
+    expect(inspect([first, seen, toMedplumProjects(first, { revealSecret: true })], { depth: 10 })).not.toContain(SUPPLIED_A);
+    expect(toMedplumProjects(first)[ORG]?.clientSecret).toBe(SECRET_SUPPLIED);
+
+    const settled = fake.writes;
+    const again = await provisionPractice(fake.client(), input(), { integrationSecret: SUPPLIED_A });
+    expect([again.projectId, again.integration.clientId]).toEqual([first.projectId, first.integration.clientId]);
+    const refused = await provisionPractice(fake.client(), input({ practiceName: 'Renamed' }), { integrationSecret: SUPPLIED_B }).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(ProvisioningError);
+    expect(inspect(refused)).not.toMatch(new RegExp(`${SUPPLIED_A}|${SUPPLIED_B}`));
+    expect(fake.writes).toBe(settled);
+
+    // Asked to rotate: the old one retires; the same rotation again does not retire the new one.
+    for (let i = 0; i < 2; i++) {
+      const rotated = await provisionPractice(fake.client(), input(), { integrationSecret: SUPPLIED_B, rotateIntegrationSecret: true });
+      expect(rotated.integration.clientSecret).toBeNull();
+      expect(client()).toMatchObject({ secret: SUPPLIED_B, retiringSecret: SUPPLIED_A });
+    }
+  });
+
+  test('a weak or malformed supplied secret is refused without repeating it, before anything is written', async () => {
+    const fake = new FakeAdmin();
+    for (const bad of ['', 'short-synthetic', `${SUPPLIED_A} with a space`]) {
+      const error = await provisionPractice(fake.client(), input(), { integrationSecret: bad }).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      if (bad) expect(inspect(error)).not.toContain(bad);
+    }
+    expect(fake.writes).toBe(0);
+  });
+
+  test('an error of the server that repeats the supplied secret is replaced', async () => {
+    const fake = new FakeAdmin();
+    const client = fake.client();
+    client.post = () => Promise.reject(new Error(`invalid client: ${SUPPLIED_A}`));
+    const error = await provisionPractice(client, input(), { integrationSecret: SUPPLIED_A }).catch((e: unknown) => e);
+    expect(inspect(error)).toContain('refused the client secret');
+    expect(inspect(error)).not.toContain(SUPPLIED_A);
+  });
+
   test('two practices get separate projects', async () => {
     const fake = new FakeAdmin();
-    const a = await provisionPractice(fake.client(), input());
-    const b = await provisionPractice(fake.client(), input({ organizationId: '9d7c7a9e-3a4b-4c55-8d66-777788889999', practiceName: 'Other Synthetic PT' }));
+    const a = await provisionPractice(fake.client(), input(), FULL);
+    const b = await provisionPractice(fake.client(), input({ organizationId: '9d7c7a9e-3a4b-4c55-8d66-777788889999', practiceName: 'Other Synthetic PT' }), FULL);
     expect(b.projectId).not.toBe(a.projectId);
     expect(b.integration.clientId).not.toBe(a.integration.clientId);
     expect(fake.search('Questionnaire', { _project: b.projectId as string })).toHaveLength(1);
@@ -274,15 +354,15 @@ describe('provisionPractice (in-memory admin)', () => {
 
   test('dry run writes nothing', async () => {
     const fake = new FakeAdmin();
-    const dry = await provisionPractice(fake.client(), input(), { dryRun: true });
+    const dry = await provisionPractice(fake.client(), input(), { ...FULL, dryRun: true });
     expect(fake.writes).toBe(0);
     expect(dry.projectId).toBeNull();
     expect(dry.actions.every((a) => a.status === 'would-create')).toBe(true);
     expect(() => toMedplumProjects(dry)).toThrow();
 
-    await provisionPractice(fake.client(), input());
+    await provisionPractice(fake.client(), input(), FULL);
     const writes = fake.writes;
-    const dry2 = await provisionPractice(fake.client(), input({ practiceName: 'Renamed' }), { dryRun: true, rotateIntegrationSecret: true });
+    const dry2 = await provisionPractice(fake.client(), input({ practiceName: 'Renamed' }), { ...FULL, dryRun: true, rotateIntegrationSecret: true });
     expect(fake.writes).toBe(writes);
     expect(dry2.actions.find((a) => a.step === 'project')?.status).toBe('would-update');
     expect(dry2.actions.find((a) => a.step === 'integration-client:secret')?.status).toBe('would-update');
@@ -292,12 +372,12 @@ describe('provisionPractice (in-memory admin)', () => {
   test('refuses non-super-admin credentials and ambiguous state', async () => {
     const fake = new FakeAdmin();
     fake.superAdmin = false;
-    await expect(provisionPractice(fake.client(), input())).rejects.toThrow(ProvisioningError);
+    await expect(provisionPractice(fake.client(), input(), FULL)).rejects.toThrow(ProvisioningError);
 
     const dup = new FakeAdmin();
-    await provisionPractice(dup.client(), input());
+    await provisionPractice(dup.client(), input(), FULL);
     const project = dup.all('Project')[0];
     dup.store.set('Project/dup', { ...(project as NonNullable<typeof project>), id: 'dup' });
-    await expect(provisionPractice(dup.client(), input())).rejects.toThrow(/resolve the duplicates/);
+    await expect(provisionPractice(dup.client(), input(), FULL)).rejects.toThrow(/resolve the duplicates/);
   });
 });

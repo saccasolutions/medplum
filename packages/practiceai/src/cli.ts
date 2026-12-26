@@ -2,10 +2,18 @@
  * PracticeAI Medplum CLI.
  *
  *   npx tsx packages/practiceai/src/cli.ts provision --name "Synthetic PT Clinic" \
- *       --org 3b0f6f0e-8a57-4a39-9a55-2f2d8d5d0c11 --admin-email admin@synthetic-pt.example \
+ *       --org 3b0f6f0e-8a57-4a39-9a55-2f2d8d5d0c11 \
  *       [--provider 'npi=1234567893,first=Pat,last=Synthetic,email=pat@synthetic-pt.example,suffix=DPT'] \
  *       [--providers-file providers.json] [--group-npi 1234567893] \
- *       [--dry-run] [--rotate-secret] [--send-invites] [--user-scope project|server] [--no-content]
+ *       [--dry-run] [--secret-stdin] [--rotate-secret] [--no-content] [--with-ai-service] \
+ *       [--with-person-logins --admin-email admin@synthetic-pt.example [--send-invites] [--user-scope project|server]]
+ *
+ * Nobody gets a Medplum login and no AI service client is made unless --with-person-logins / --with-ai-service ask for it.
+ * --secret-stdin reads the integration client's secret from standard input (never an argument or a variable); it is not
+ * printed back.
+ *
+ *   npx tsx packages/practiceai/src/cli.ts revoke-tokens --project <id> --client <id>
+ *       # ends every login and token of a practice's integration client; change its secret first
  *
  *   npx tsx packages/practiceai/src/cli.ts content      # print the PT content resources as a Bundle
  *
@@ -18,24 +26,27 @@
  * Output: progress (never secrets) on stderr; one JSON document on stdout:
  *   { "result": {...}, "MEDPLUM_PROJECTS": { "<org>": { projectId, clientId, clientSecret, baseUrl } } }
  * clientSecret is the real one-time integration secret ONLY when this run created or rotated the
- * client; store it in the secret manager immediately, it cannot be displayed again.
+ * client without --secret-stdin; store it in the secret manager immediately, it cannot be displayed again.
  */
 import { MedplumClient } from '@medplum/core';
 import type { Bundle } from '@medplum/fhirtypes';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { ptContentResources } from './content';
-import { SECRET_NOT_REISSUED, toMedplumProjects } from './provisioning/gateway-config';
+import { SECRET_NOT_REISSUED, SECRET_SUPPLIED, toMedplumProjects } from './provisioning/gateway-config';
+import { revokeIntegrationTokens } from './provisioning/project-admin';
 import { provisionPractice } from './provisioning/provision';
 import type { ProviderInput } from './provisioning/types';
 import { ProvisioningInputError } from './provisioning/validate';
 
 const USAGE = `usage:
-  cli.ts provision --name <practice name> --org <billing org UUID> --admin-email <email>
-                   [--admin-first <name>] [--admin-last <name>] [--group-npi <npi>]
+  cli.ts provision --name <practice name> --org <billing org UUID> [--group-npi <npi>]
                    [--provider 'npi=..,first=..,last=..[,email=..][,suffix=..][,taxonomy=..]']...
-                   [--providers-file <json array>] [--dry-run] [--rotate-secret] [--send-invites]
-                   [--user-scope project|server] [--no-content]
+                   [--providers-file <json array>] [--dry-run] [--secret-stdin] [--rotate-secret]
+                   [--no-content] [--with-ai-service]
+                   [--with-person-logins --admin-email <email> [--admin-first <name>] [--admin-last <name>]
+                    [--send-invites] [--user-scope project|server]]
+  cli.ts revoke-tokens --project <Medplum project id> --client <integration client id>
   cli.ts content
 env: MEDPLUM_BASE_URL, MEDPLUM_ADMIN_CLIENT_ID, MEDPLUM_ADMIN_CLIENT_SECRET[, MEDPLUM_GATEWAY_BASE_URL]`;
 
@@ -55,6 +66,32 @@ function log(message: string): void {
   process.stderr.write(`${message}\n`);
 }
 
+/** The super admin client of the environment, signed in; undefined when it is not set. */
+async function connect(): Promise<MedplumClient | undefined> {
+  const clientId = process.env.MEDPLUM_ADMIN_CLIENT_ID;
+  const clientSecret = process.env.MEDPLUM_ADMIN_CLIENT_SECRET;
+  if (!clientId || !clientSecret) {
+    log('MEDPLUM_ADMIN_CLIENT_ID and MEDPLUM_ADMIN_CLIENT_SECRET (Super Admin project client) are required');
+    return undefined;
+  }
+  const admin = new MedplumClient({ baseUrl: process.env.MEDPLUM_BASE_URL ?? 'http://localhost:8103/', fetch });
+  await admin.startClientLogin(clientId, clientSecret);
+  return admin;
+}
+
+async function revokeTokensCommand(args: string[]): Promise<number> {
+  const { values } = parseArgs({ args, options: { project: { type: 'string' }, client: { type: 'string' } }, strict: true });
+  if (!values.project || !values.client) {
+    log(USAGE);
+    return 2;
+  }
+  const admin = await connect();
+  if (!admin) return 2;
+  const { endedMemberships } = await revokeIntegrationTokens(admin, { projectId: values.project, clientId: values.client });
+  log(endedMemberships.length > 0 ? 'every login and token issued to the client before now is refused' : 'the client has no active membership: nothing it holds works');
+  return 0;
+}
+
 async function provisionCommand(args: string[]): Promise<number> {
   const { values } = parseArgs({
     args,
@@ -68,6 +105,9 @@ async function provisionCommand(args: string[]): Promise<number> {
       provider: { type: 'string', multiple: true },
       'providers-file': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
+      'secret-stdin': { type: 'boolean', default: false },
+      'with-person-logins': { type: 'boolean', default: false },
+      'with-ai-service': { type: 'boolean', default: false },
       'rotate-secret': { type: 'boolean', default: false },
       'send-invites': { type: 'boolean', default: false },
       'user-scope': { type: 'string' },
@@ -75,8 +115,12 @@ async function provisionCommand(args: string[]): Promise<number> {
     },
     strict: true,
   });
-  if (!values.name || !values.org || !values['admin-email']) {
+  if (!values.name || !values.org || (values['with-person-logins'] && !values['admin-email'])) {
     log(USAGE);
+    return 2;
+  }
+  if (!values['with-person-logins'] && (values['admin-email'] || values['send-invites'])) {
+    log('--admin-email and --send-invites are for people who sign in to Medplum: add --with-person-logins, or leave them out');
     return 2;
   }
   const userScope = values['user-scope'];
@@ -91,23 +135,16 @@ async function provisionCommand(args: string[]): Promise<number> {
     providers.push(...(parsed as ProviderInput[]));
   }
 
-  const baseUrl = process.env.MEDPLUM_BASE_URL ?? 'http://localhost:8103/';
-  const clientId = process.env.MEDPLUM_ADMIN_CLIENT_ID;
-  const clientSecret = process.env.MEDPLUM_ADMIN_CLIENT_SECRET;
-  if (!clientId || !clientSecret) {
-    log('MEDPLUM_ADMIN_CLIENT_ID and MEDPLUM_ADMIN_CLIENT_SECRET (Super Admin project client) are required');
-    return 2;
-  }
-  const admin = new MedplumClient({ baseUrl, fetch });
-  await admin.startClientLogin(clientId, clientSecret);
-  log(`connected to ${admin.getBaseUrl()} as super admin client ${clientId}${values['dry-run'] ? ' (dry run: no writes)' : ''}`);
+  const admin = await connect();
+  if (!admin) return 2;
+  log(`connected to ${admin.getBaseUrl()} as super admin client ${process.env.MEDPLUM_ADMIN_CLIENT_ID}${values['dry-run'] ? ' (dry run: no writes)' : ''}`);
 
   const result = await provisionPractice(
     admin,
     {
       practiceName: values.name,
       organizationId: values.org,
-      adminEmail: values['admin-email'],
+      ...(values['admin-email'] ? { adminEmail: values['admin-email'] } : {}),
       ...(values['admin-first'] ? { adminFirstName: values['admin-first'] } : {}),
       ...(values['admin-last'] ? { adminLastName: values['admin-last'] } : {}),
       ...(values['group-npi'] ? { groupNpi: values['group-npi'] } : {}),
@@ -115,6 +152,9 @@ async function provisionCommand(args: string[]): Promise<number> {
     },
     {
       dryRun: values['dry-run'],
+      ...(values['secret-stdin'] ? { integrationSecret: readFileSync(0, 'utf8').trim() } : {}),
+      personMemberships: values['with-person-logins'],
+      aiServiceClient: values['with-ai-service'],
       rotateIntegrationSecret: values['rotate-secret'],
       sendInviteEmails: values['send-invites'],
       ...(userScope ? { userScope } : {}),
@@ -133,6 +173,8 @@ async function provisionCommand(args: string[]): Promise<number> {
         'MEDPLUM_PROJECTS below contains the ONE-TIME integration client secret. Store it in the secret manager now (never commit it); it will not be shown again. Rerun with --rotate-secret to issue a new one.';
       output.warning = warning;
       log(`\nWARNING: ${warning}\n`);
+    } else if (result.integration.secretSupplied) {
+      log(`\nThe client has the supplied secret. clientSecret is a placeholder: "${SECRET_SUPPLIED}"`);
     } else {
       log(`\nNo new secret issued (client already existed). clientSecret is a placeholder: "${SECRET_NOT_REISSUED}"`);
     }
@@ -155,6 +197,7 @@ export async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   try {
     if (command === 'provision') return await provisionCommand(rest);
+    if (command === 'revoke-tokens') return await revokeTokensCommand(rest);
     if (command === 'content') return contentCommand();
     log(USAGE);
     return command === undefined || command === '--help' || command === '-h' ? 0 : 2;

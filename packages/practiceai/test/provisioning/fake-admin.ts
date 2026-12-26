@@ -2,6 +2,7 @@
  * In-memory stand-in for the super admin MedplumClient (unit tests only).
  * Implements just the search semantics provisioning relies on.
  */
+import { OperationOutcomeError, notFound, preconditionFailed } from '@medplum/core';
 import type { Project, ProjectMembership, Resource } from '@medplum/fhirtypes';
 import { randomUUID } from 'node:crypto';
 import type { AdminClient } from '../../src/provisioning/types';
@@ -12,6 +13,8 @@ function matches(resource: Stored, key: string, value: string): boolean {
   const r = resource as unknown as Record<string, unknown>;
   switch (key) {
     case '_count':
+    case '_offset':
+    case '_sort':
       return true;
     case '_project':
       return resource.meta?.project === value;
@@ -65,10 +68,13 @@ export class FakeAdmin {
     const api = {
       getBaseUrl: () => 'http://fake-medplum.local/',
       getProject: () => ({ resourceType: 'Project', superAdmin: self.superAdmin }) as Project,
-      searchResources: async (type: string, query: Record<string, string>) => structuredClone(self.search(type, query)),
+      searchResources: async (type: string, query: Record<string, string>) => {
+        const from = Number(query._offset ?? 0);
+        return structuredClone(self.search(type, query).slice(from, from + Number(query._count ?? 20)));
+      },
       readResource: async (type: string, id: string) => {
         const r = self.store.get(`${type}/${id}`);
-        if (!r) throw new Error('not found');
+        if (!r) throw new OperationOutcomeError(notFound);
         return structuredClone(r);
       },
       createResource: async (resource: Resource) => self.put({ ...resource, id: undefined }),
@@ -76,7 +82,11 @@ export class FakeAdmin {
         const existing = self.search(resource.resourceType, Object.fromEntries(new URLSearchParams(query)));
         return existing[0] ? structuredClone(existing[0]) : self.put({ ...resource, id: undefined });
       },
-      updateResource: async (resource: Resource) => {
+      updateResource: async (resource: Resource, options?: { headers?: Record<string, string> }) => {
+        const ifMatch = /^W\/"(.*)"$/.exec(options?.headers?.['If-Match'] ?? '')?.[1];
+        if (ifMatch !== undefined && self.store.get(`${resource.resourceType}/${resource.id}`)?.meta?.versionId !== ifMatch) {
+          throw new OperationOutcomeError(preconditionFailed);
+        }
         if (!resource.id || !self.store.has(`${resource.resourceType}/${resource.id}`)) throw new Error('update of missing resource');
         return self.put(resource);
       },
@@ -90,7 +100,7 @@ export class FakeAdmin {
             resourceType: 'ClientApplication',
             name: body.name as string,
             description: body.description as string,
-            secret: randomUUID().replaceAll('-', ''),
+            secret: (body.secret as string | undefined) ?? randomUUID().replaceAll('-', ''),
             meta: { project: projectId },
           });
           self.put<ProjectMembership>({

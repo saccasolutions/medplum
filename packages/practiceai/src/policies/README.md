@@ -19,6 +19,7 @@ Each live run creates new synthetic projects named `practiceai-test-{a,b}-<run>`
 - `upsertPracticePolicies(superAdminClient, opts)` creates or updates the policies in a practice project. It is idempotent and matches on name.
 - `createPracticeProject(superAdminClient, name)` creates a project with `features: ['transaction-bundles']`. This feature is required: see finding 5.
 - `inviteRoleUser(...)` creates a human user with a Practitioner profile. It always sets `admin: false`. `createRoleClient(...)` creates a ClientApplication bound to a policy, for `ai_service` and the billing integration.
+- `buildRecordExportPolicy(projectId)` builds the read-only policy a project `$export` runs under (not a role; see `../provisioning/record-export.ts`).
 - `lockedEntry`, `LOCK_PREDICATES`, `buildSignLockEntries`, `withLockLabel` are the lock building blocks.
 
 ## Roles
@@ -31,7 +32,7 @@ Each live run creates new synthetic projects named `practiceai-test-{a,b}-<run>`
 | rcm_supervisor | same as biller, plus AuditEvent | same as biller, plus DetectedIssue (disposition of AI findings) |
 | practice_admin | chart (read only), financial (read only), AuditEvent, AccessPolicy (read only), ClientApplication with `secret` hidden | Practitioner, PractitionerRole, Organization, Location, HealthcareService, scheduling, Task. **No clinical edits.** Not a Medplum project admin (see below) |
 | ai_service | clinical note types, Patient (`photo`, `telecom` and `contact` hidden), Coverage, directory, ClaimResponse | **only** Claim with `status = 'draft'` (it can never submit one or edit a non-draft claim), Task, Communication, DetectedIssue |
-| integration (billing app) | the app's `SUPPORTED_RESOURCE_TYPES` plus workflow types | Patient, RelatedPerson, Organization, Coverage, all clinical note types (with the lock), financial types, workflow types, Binary (create). Practitioner and Location are read only |
+| integration (billing app) | the app's `SUPPORTED_RESOURCE_TYPES` plus workflow types | Patient, RelatedPerson, Organization, Coverage, all clinical note types (with the lock), financial types, workflow types, Binary (create), Provenance (create: who did it, never changed or deleted). Practitioner and Location are read only |
 
 No policy uses `'*'`. Anything not listed is denied, including AccessPolicy, ClientApplication, Bot, Subscription and ProjectMembership. Binary is create/read only, so a Binary referenced by a signed document can never be overwritten.
 

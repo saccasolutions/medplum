@@ -81,4 +81,6 @@ export const PROVISIONING_SYSTEMS = {
   organizationId: `${SID}/organization-id`,
   /** Stable key of a platform-provisioned user profile (e.g. "practice-admin:<email>"). */
   provisionedUser: `${SID}/provisioned-user`,
+  /** On a client's ProjectMembership: the id of the one it replaced when the client's tokens were ended. */
+  followsMembership: `${SID}/follows-membership`,
 } as const;

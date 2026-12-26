@@ -11,6 +11,9 @@ import type { MedplumProjectEnv, ProvisionResult } from './types';
 /** Placeholder written when this run did not issue the secret (it was returned once, earlier). */
 export const SECRET_NOT_REISSUED = '<unchanged: use the secret issued when this client was created, or rerun with --rotate-secret>';
 
+/** Placeholder written when the caller supplied the secret: it is not repeated. */
+export const SECRET_SUPPLIED = '<supplied by the caller: not repeated>';
+
 export interface GatewayEntryOptions {
   /** Include the real one-time secret (only when this run issued it). Default false: redacted. */
   revealSecret?: boolean;
@@ -27,7 +30,7 @@ export function toMedplumProjects(result: ProvisionResult, options: GatewayEntry
     throw new Error('practice is not provisioned (dry run?): no projectId/clientId');
   }
   const secret = result.integration.clientSecret;
-  const clientSecret = secret ? (options.revealSecret ? secret.reveal() : secret.toString()) : SECRET_NOT_REISSUED;
+  const clientSecret = secret ? (options.revealSecret ? secret.reveal() : secret.toString()) : result.integration.secretSupplied ? SECRET_SUPPLIED : SECRET_NOT_REISSUED;
   return {
     [result.organizationId]: {
       projectId: result.projectId,

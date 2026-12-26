@@ -8,17 +8,20 @@
  *   Project                    identifier  <sid/organization-id>|<billing org UUID>   (super admin search)
  *   Organization               identifier  <sid/organization-id>|<billing org UUID>   (in the project)
  *   AccessPolicy (per role)    name:exact  from the policies module                   (in the project)
- *   ClientApplication x2       name:exact  "PracticeAI Billing Integration" / "PracticeAI AI Service"
+ *   ClientApplication          name:exact  "PracticeAI Billing Integration" (option aiServiceClient: "PracticeAI AI Service")
  *   Practitioner (providers)   identifier  http://hl7.org/fhir/sid/us-npi|<NPI>
- *   Practitioner (admin)       identifier  <sid/provisioned-user>|practice-admin:<email>
- *   ProjectMembership          project + profile (users) / project + user (clients)
+ *   ProjectMembership          project + user (clients)
+ *   option personMemberships:  Practitioner of the admin (<sid/provisioned-user>|practice-admin:<email>) and a
+ *                              ProjectMembership per person (project + profile)
  *   Content                    url + version                                           (conditional create)
  *
  * All writes are made by a super admin with meta.project set to the practice
  * project, so every resource lives inside that practice's project.
  *
- * The integration client's secret is returned once (OneTimeSecret, redacted
- * in logs/JSON) when the client is created or rotated, and never logged.
+ * By default nobody gets a Medplum login and no AI service client is made.
+ *
+ * The integration client's secret is supplied by the caller (integrationSecret, never returned) or made by the
+ * server and returned once (OneTimeSecret, redacted in logs/JSON). It is never logged.
  */
 import type {
   AccessPolicy,
@@ -36,7 +39,8 @@ import { randomBytes } from 'node:crypto';
 import { ptContentResources } from '../content';
 import { EXT, PROVISIONING_SYSTEMS, SYSTEMS } from '../content/constants';
 import { REQUIRED_PROJECT_FEATURES, buildPracticePolicies, mergeSystemSettings } from '../policies';
-import { OneTimeSecret } from './secret';
+import { ProvisioningError } from './errors';
+import { OneTimeSecret, suppliedSecret, withoutSecrets } from './secret';
 import type {
   AdminClient,
   ProviderInput,
@@ -60,13 +64,6 @@ export const BOUND_ROLES = {
   integration: 'integration',
   aiService: 'ai_service',
 } as const;
-
-export class ProvisioningError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ProvisioningError';
-  }
-}
 
 // ------------------------------------------------------------------ helpers
 
@@ -163,14 +160,14 @@ export function adminUserKey(email: string): string {
   return `practice-admin:${email.toLowerCase()}`;
 }
 
-export function buildAdminPractitioner(input: ProvisionPracticeInput, projectId: string): Practitioner {
+export function buildAdminPractitioner(input: ProvisionPracticeInput, email: string, projectId: string): Practitioner {
   return {
     resourceType: 'Practitioner',
     meta: { project: projectId },
     active: true,
     name: [{ given: [input.adminFirstName ?? 'Practice'], family: input.adminLastName ?? 'Admin' }],
-    identifier: [{ system: PROVISIONING_SYSTEMS.provisionedUser, value: adminUserKey(input.adminEmail) }],
-    telecom: [{ system: 'email', use: 'work', value: input.adminEmail }],
+    identifier: [{ system: PROVISIONING_SYSTEMS.provisionedUser, value: adminUserKey(email) }],
+    telecom: [{ system: 'email', use: 'work', value: email }],
   };
 }
 
@@ -257,6 +254,17 @@ async function ensureSuperAdmin(admin: AdminClient): Promise<void> {
   }
 }
 
+/** A supplied secret that is not the client's is refused here, before anything is written: replacing it would cut off whoever uses it. */
+async function assertSameSecret(p: Provisioner, projectId: string, supplied: string): Promise<void> {
+  const client = await p.findOne<ClientApplication>('integration-client', 'ClientApplication', { 'name:exact': INTEGRATION_CLIENT_NAME, _project: projectId });
+  if (!client || client.secret === supplied) return;
+  // Without a membership the client never worked: the run repairs it and gives it the supplied secret.
+  const memberships = await p.findAll('ProjectMembership', { project: `Project/${projectId}`, user: `ClientApplication/${client.id}` });
+  if (memberships.length > 0) {
+    throw new ProvisioningError(`integration-client: ${refString(client)} has another secret than the supplied one; rotate it (rotateIntegrationSecret) or supply the current one`);
+  }
+}
+
 /**
  * Provision (or converge) one practice. See the module comment for the keys
  * that make it idempotent. Throws ProvisioningInputError for bad input and
@@ -267,7 +275,9 @@ export async function provisionPractice(
   rawInput: ProvisionPracticeInput,
   options: ProvisionOptions = {},
 ): Promise<ProvisionResult> {
-  const input = normalizeProvisionInput(rawInput);
+  const input = normalizeProvisionInput(rawInput, options);
+  const supplied = options.integrationSecret === undefined ? undefined : suppliedSecret(options.integrationSecret);
+  const adminEmail = options.personMemberships ? input.adminEmail : undefined;
   await ensureSuperAdmin(admin);
   const p = new Provisioner(admin, options);
   const policyBuilder: RolePolicyBuilder = options.policies ?? ((projectId) => buildPracticePolicies({ projectId }));
@@ -277,9 +287,9 @@ export async function provisionPractice(
     projectId: null,
     practiceOrganizationId: null,
     accessPolicies: {},
-    integration: { clientId: null, clientSecret: null },
+    integration: { clientId: null, clientSecret: null, secretSupplied: false },
     aiService: { clientId: null },
-    admin: { email: input.adminEmail, practitionerId: null, membershipId: null },
+    admin: { email: adminEmail ?? null, practitionerId: null, membershipId: null },
     providers: (input.providers ?? []).map((pr) => ({ npi: pr.npi, practitionerId: null, membershipId: null })),
     content: [],
     baseUrl: options.baseUrl ?? admin.getBaseUrl(),
@@ -289,6 +299,7 @@ export async function provisionPractice(
 
   // 1. Project (one per practice).
   const existingProject = await p.findOne<Project>('project', 'Project', { identifier: orgKey });
+  if (existingProject && supplied && !options.rotateIntegrationSecret) await assertSameSecret(p, existingProject.id, supplied);
   const projectDesired = buildProject(input);
   const project = await p.converge<Project>('project', existingProject, projectDesired, ['name', 'identifier', 'features', 'systemSetting'], (e) => ({
     ...e,
@@ -299,9 +310,11 @@ export async function provisionPractice(
   }));
   if (!project) {
     // Dry run of a brand-new practice: everything downstream would be created.
-    for (const step of ['organization', 'access-policies', 'integration-client', 'ai-service-client', 'practice-admin', 'providers', 'content']) {
-      p.record(step, 'would-create');
-    }
+    const steps = ['organization', 'access-policies', 'integration-client', 'providers'];
+    if (options.aiServiceClient) steps.push('ai-service-client');
+    if (options.personMemberships) steps.push('practice-admin');
+    if (options.loadContent !== false) steps.push('content');
+    for (const step of steps) p.record(step, 'would-create');
     return result;
   }
   const projectId = project.id;
@@ -338,8 +351,10 @@ export async function provisionPractice(
     result.accessPolicies[role] = saved?.id ?? null;
   }
 
-  // 4. ClientApplications (billing integration, AI service) bound to their policies.
-  const ensureClient = async (step: string, name: string, description: string, role: string, rotate: boolean) => {
+  // 4. ClientApplications (billing integration, optionally the AI service) bound to their policies.
+  const ensureClient = async (step: string, name: string, description: string, role: string, rotate: boolean, wanted?: string) => {
+    // A supplied secret is the caller's already: only one made here is handed back.
+    const issued = (value: string): OneTimeSecret | null => (wanted === undefined ? new OneTimeSecret(value) : null);
     const policy = policyIds[role];
     const existing = await p.findOne<ClientApplication>(step, 'ClientApplication', { 'name:exact': name, ...inProject });
     if (!existing) {
@@ -347,14 +362,17 @@ export async function provisionPractice(
         p.record(step, 'would-create', 'ClientApplication');
         return { clientId: null, secret: null };
       }
-      const created = await admin.post<ClientApplication>(`admin/projects/${projectId}/client`, {
-        name,
-        description,
-        accessPolicy: ref(policy),
-      });
-      if (!created.id || !created.secret) throw new ProvisioningError(`${step}: server did not return the new client`);
+      const created = await withoutSecrets([wanted], () =>
+        admin.post<ClientApplication>(`admin/projects/${projectId}/client`, {
+          name,
+          description,
+          accessPolicy: ref(policy),
+          ...(wanted === undefined ? {} : { secret: wanted }),
+        }),
+      );
+      if (!created.id || !created.secret || (wanted !== undefined && created.secret !== wanted)) throw new ProvisioningError(`${step}: server did not return the new client`);
       p.record(step, 'created', refString(created), `bound to AccessPolicy/${policy.id}`);
-      return { clientId: created.id, secret: new OneTimeSecret(created.secret) };
+      return { clientId: created.id, secret: issued(created.secret) };
     }
     p.record(step, 'unchanged', refString(existing));
     // Converge the membership's policy binding.
@@ -380,21 +398,25 @@ export async function provisionPractice(
         accessPolicy: ref(policy),
       })) as WithId<ProjectMembership>;
       p.record(`${step}:membership`, 'created', refString(repaired), 'repaired: client had no membership (interrupted creation)');
-      const value = newSecret();
-      await admin.updateResource<ClientApplication>({ ...existing, secret: value });
-      p.record(`${step}:secret`, 'updated', refString(existing), 'new secret issued: the original was never delivered');
-      return { clientId: existing.id, secret: new OneTimeSecret(value) };
+      const value = wanted ?? newSecret();
+      await withoutSecrets([value, existing.secret], () => admin.updateResource<ClientApplication>({ ...existing, secret: value }));
+      p.record(`${step}:secret`, 'updated', refString(existing), wanted === undefined ? 'new secret issued: the original was never delivered' : 'the supplied secret');
+      return { clientId: existing.id, secret: issued(value) };
     }
     if (policy) {
       await p.converge<ProjectMembership>(`${step}:membership`, membership, desiredMembership(membership, policy, false), ['accessPolicy', 'access', 'admin']);
     }
     let secret: OneTimeSecret | null = null;
     if (rotate) {
-      if (p.dryRun) p.record(`${step}:secret`, 'would-update', refString(existing));
+      // The supplied secret is in place already: a repeat of the same rotation, which must not retire it.
+      if (wanted !== undefined && existing.secret === wanted) p.record(`${step}:secret`, 'unchanged', refString(existing));
+      else if (p.dryRun) p.record(`${step}:secret`, 'would-update', refString(existing));
       else {
-        const value = newSecret();
-        await admin.updateResource<ClientApplication>({ ...existing, secret: value, retiringSecret: existing.secret });
-        secret = new OneTimeSecret(value);
+        const value = wanted ?? newSecret();
+        await withoutSecrets([value, existing.secret], () =>
+          admin.updateResource<ClientApplication>({ ...existing, secret: value, retiringSecret: existing.secret }),
+        );
+        secret = issued(value);
         p.record(`${step}:secret`, 'updated', refString(existing), 'secret rotated; previous secret kept as retiringSecret');
       }
     }
@@ -406,13 +428,16 @@ export async function provisionPractice(
     `Billing/RCM platform server for organization ${input.organizationId} (MedplumFhirGateway)`,
     BOUND_ROLES.integration,
     options.rotateIntegrationSecret === true,
+    supplied,
   );
-  result.integration = { clientId: integration.clientId, clientSecret: integration.secret };
-  // The AI service secret is not returned: issue it via rotation in the Medplum admin UI when needed.
-  const ai = await ensureClient('ai-service-client', AI_SERVICE_CLIENT_NAME, 'AI service identity (whitelisted workflow/claim writes only)', BOUND_ROLES.aiService, false);
-  result.aiService = { clientId: ai.clientId };
+  result.integration = { clientId: integration.clientId, clientSecret: integration.secret, secretSupplied: supplied !== undefined && !p.dryRun };
+  if (options.aiServiceClient) {
+    // The AI service secret is not returned: issue it via rotation in the Medplum admin UI when needed.
+    const ai = await ensureClient('ai-service-client', AI_SERVICE_CLIENT_NAME, 'AI service identity (whitelisted workflow/claim writes only)', BOUND_ROLES.aiService, false);
+    result.aiService = { clientId: ai.clientId };
+  }
 
-  // 5. Users: practice admin + providers.
+  // 5. Practitioner per provider; with personMemberships also the practice admin and a login for each person.
   const ensureMembership = async (
     step: string,
     profile: WithId<Practitioner> | undefined,
@@ -447,26 +472,28 @@ export async function provisionPractice(
     return membership.id ?? null;
   };
 
-  const adminDesired = buildAdminPractitioner(input, projectId);
-  const adminPractitioner = await p.converge<Practitioner>(
-    'practice-admin:practitioner',
-    await p.findOne<Practitioner>('practice-admin:practitioner', 'Practitioner', {
-      identifier: `${PROVISIONING_SYSTEMS.provisionedUser}|${adminUserKey(input.adminEmail)}`,
-      ...inProject,
-    }),
-    adminDesired,
-    ['active', 'identifier'],
-    (e) => ({ ...e, active: true, identifier: mergeIdentifiers(e.identifier, adminDesired.identifier ?? []) }),
-  );
-  result.admin.practitionerId = adminPractitioner?.id ?? null;
-  result.admin.membershipId = await ensureMembership(
-    'practice-admin:membership',
-    adminPractitioner,
-    { email: input.adminEmail, firstName: input.adminFirstName ?? 'Practice', lastName: input.adminLastName ?? 'Admin' },
-    BOUND_ROLES.practiceAdmin,
-    // Never a Medplum project admin: project admins bypass AccessPolicies (see policies/roles.ts).
-    false,
-  );
+  if (adminEmail) {
+    const adminDesired = buildAdminPractitioner(input, adminEmail, projectId);
+    const adminPractitioner = await p.converge<Practitioner>(
+      'practice-admin:practitioner',
+      await p.findOne<Practitioner>('practice-admin:practitioner', 'Practitioner', {
+        identifier: `${PROVISIONING_SYSTEMS.provisionedUser}|${adminUserKey(adminEmail)}`,
+        ...inProject,
+      }),
+      adminDesired,
+      ['active', 'identifier'],
+      (e) => ({ ...e, active: true, identifier: mergeIdentifiers(e.identifier, adminDesired.identifier ?? []) }),
+    );
+    result.admin.practitionerId = adminPractitioner?.id ?? null;
+    result.admin.membershipId = await ensureMembership(
+      'practice-admin:membership',
+      adminPractitioner,
+      { email: adminEmail, firstName: input.adminFirstName ?? 'Practice', lastName: input.adminLastName ?? 'Admin' },
+      BOUND_ROLES.practiceAdmin,
+      // Never a Medplum project admin: project admins bypass AccessPolicies (see policies/roles.ts).
+      false,
+    );
+  }
 
   for (const [i, provider] of (input.providers ?? []).entries()) {
     const desired = buildProviderPractitioner(provider, projectId);
@@ -481,7 +508,7 @@ export async function provisionPractice(
     const entry = result.providers[i];
     if (entry) {
       entry.practitionerId = practitioner?.id ?? null;
-      if (provider.email) {
+      if (options.personMemberships && provider.email) {
         entry.membershipId = await ensureMembership(
           `${step}:membership`,
           practitioner,

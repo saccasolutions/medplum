@@ -8,7 +8,7 @@ import type { Project, ProjectMembership } from '@medplum/fhirtypes';
 import { describe, expect, test } from 'vitest';
 import { REQUIRED_PROJECT_FEATURES, SIGNED_LOCK_PROJECT_SETTING } from '../../src/policies';
 import { INTEGRATION_CLIENT_NAME, npiWithCheckDigit, provisionPractice } from '../../src/provisioning';
-import type { ProvisionPracticeInput } from '../../src/provisioning';
+import type { ProvisionOptions, ProvisionPracticeInput } from '../../src/provisioning';
 import type { AdminClient } from '../../src/provisioning/types';
 import { FakeAdmin } from './fake-admin';
 
@@ -48,20 +48,26 @@ function census(fake: FakeAdmin): Record<string, number> {
   return out;
 }
 
-describe('provisioning survives a crash at every write', () => {
+const SUPPLIED = 'synthetic-supplied-secret-0000000000000001';
+const FULL: ProvisionOptions = { personMemberships: true, aiServiceClient: true };
+
+describe.each<[string, ProvisionOptions, number]>([
+  ['with logins for people and the AI service client', FULL, 15],
+  ['by default, with a supplied secret', { integrationSecret: SUPPLIED }, 12],
+])('provisioning survives a crash at every write (%s)', (_name, options, atLeast) => {
   const clean = new FakeAdmin();
   let baseline: Record<string, number> = {};
   let totalWrites = 0;
 
   test('baseline: a clean run, then a no-op rerun', async () => {
     const counter = { writes: 0 };
-    await provisionPractice(crashing(clean.client(), -1, counter), INPUT);
+    await provisionPractice(crashing(clean.client(), -1, counter), INPUT, options);
     totalWrites = counter.writes; // client-level write calls
     const stored = clean.writes;
     baseline = census(clean);
-    await provisionPractice(clean.client(), INPUT);
+    await provisionPractice(clean.client(), INPUT, options);
     expect(clean.writes).toBe(stored);
-    expect(totalWrites).toBeGreaterThan(15);
+    expect(totalWrites).toBeGreaterThan(atLeast);
     const project = clean.all('Project')[0] as Project;
     expect(project.features).toEqual(expect.arrayContaining([...REQUIRED_PROJECT_FEATURES]));
   });
@@ -69,20 +75,22 @@ describe('provisioning survives a crash at every write', () => {
   test('crash at write #N, rerun: same resources as a clean run, and the next run is a no-op', async () => {
     for (let n = 0; n < totalWrites; n++) {
       const fake = new FakeAdmin();
-      await expect(provisionPractice(crashing(fake.client(), n), INPUT)).rejects.toBeInstanceOf(Crash);
-      const recovered = await provisionPractice(fake.client(), INPUT);
+      await expect(provisionPractice(crashing(fake.client(), n), INPUT, options)).rejects.toBeInstanceOf(Crash);
+      const recovered = await provisionPractice(fake.client(), INPUT, options);
       expect(census(fake), `crash at write #${n}`).toEqual(baseline);
       const settled = fake.writes;
-      await provisionPractice(fake.client(), INPUT);
+      await provisionPractice(fake.client(), INPUT, options);
       expect(fake.writes, `no-op after recovery (crash at #${n})`).toBe(settled);
       expect(recovered.projectId).toBeTruthy();
       expect(recovered.integration.clientId).toBeTruthy();
     }
   });
+});
 
+describe('provisioning repairs what an interruption or a hand left behind', () => {
   test('a ClientApplication left without a membership (non-atomic server endpoint) is repaired with a fresh secret', async () => {
     const fake = new FakeAdmin();
-    const first = await provisionPractice(fake.client(), INPUT);
+    const first = await provisionPractice(fake.client(), INPUT, FULL);
     const clientId = first.integration.clientId as string;
     const oldSecret = first.integration.clientSecret?.reveal();
     const membership = fake
@@ -91,7 +99,7 @@ describe('provisioning survives a crash at every write', () => {
     expect(membership).toBeDefined();
     fake.store.delete(`ProjectMembership/${membership?.id}`);
 
-    const repaired = await provisionPractice(fake.client(), INPUT);
+    const repaired = await provisionPractice(fake.client(), INPUT, FULL);
     expect(repaired.integration.clientId).toBe(clientId);
     const newSecret = repaired.integration.clientSecret?.reveal();
     expect(newSecret).toBeTruthy();
@@ -109,32 +117,42 @@ describe('provisioning survives a crash at every write', () => {
     expect(fake.all('ClientApplication').filter((c) => (c as { name?: string }).name === INTEGRATION_CLIENT_NAME)).toHaveLength(1);
   });
 
+  test('a ClientApplication left without a membership gets the supplied secret, which is not handed back', async () => {
+    const fake = new FakeAdmin();
+    const first = await provisionPractice(fake.client(), INPUT);
+    const m = fake.all('ProjectMembership').find((x) => (x as ProjectMembership).user?.reference === `ClientApplication/${first.integration.clientId}`);
+    fake.store.delete(`ProjectMembership/${m?.id}`);
+    const repaired = await provisionPractice(fake.client(), INPUT, { integrationSecret: SUPPLIED });
+    expect(repaired.integration).toEqual({ clientId: first.integration.clientId, clientSecret: null, secretSupplied: true });
+    expect((fake.store.get(`ClientApplication/${first.integration.clientId}`) as { secret?: string }).secret).toBe(SUPPLIED);
+  });
+
   test('an existing project without transaction-bundles is repaired; other features are kept', async () => {
     const fake = new FakeAdmin();
-    await provisionPractice(fake.client(), INPUT);
+    await provisionPractice(fake.client(), INPUT, FULL);
     const project = fake.all('Project')[0] as Project & { id: string };
     fake.store.set(`Project/${project.id}`, { ...project, features: ['bots'] } as never);
-    const r = await provisionPractice(fake.client(), INPUT);
+    const r = await provisionPractice(fake.client(), INPUT, FULL);
     expect(r.actions.find((a) => a.step === 'project')?.status).toBe('updated');
     expect((fake.all('Project')[0] as Project).features).toEqual(['bots', ...REQUIRED_PROJECT_FEATURES]);
   });
 
   test('an existing project without (or with a cleared) signed-lock flag is repaired; other settings kept', async () => {
     const fake = new FakeAdmin();
-    await provisionPractice(fake.client(), INPUT);
+    await provisionPractice(fake.client(), INPUT, FULL);
     const project = fake.all('Project')[0] as Project & { id: string };
     expect(project.systemSetting).toEqual([{ name: SIGNED_LOCK_PROJECT_SETTING, valueBoolean: true }]);
     const other = { name: 'rateLimit', valueInteger: 100 };
     for (const systemSetting of [undefined, [other], [other, { name: SIGNED_LOCK_PROJECT_SETTING, valueBoolean: false }]]) {
       fake.store.set(`Project/${project.id}`, { ...project, systemSetting } as never);
-      const r = await provisionPractice(fake.client(), INPUT);
+      const r = await provisionPractice(fake.client(), INPUT, FULL);
       expect(r.actions.find((a) => a.step === 'project')?.status).toBe('updated');
       const repaired = (fake.all('Project')[0] as Project).systemSetting;
       expect(repaired).toContainEqual({ name: SIGNED_LOCK_PROJECT_SETTING, valueBoolean: true });
       if (systemSetting) {
         expect(repaired).toContainEqual(other);
       }
-      const again = await provisionPractice(fake.client(), INPUT);
+      const again = await provisionPractice(fake.client(), INPUT, FULL);
       expect(again.actions.find((a) => a.step === 'project')?.status).toBe('unchanged');
     }
   });

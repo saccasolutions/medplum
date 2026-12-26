@@ -27,12 +27,14 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { PT_SOAP_QUESTIONNAIRE, SYSTEMS } from '../../src/content';
 import { npiWithCheckDigit, provisionPractice, toMedplumProjects } from '../../src/provisioning';
-import type { MedplumProjectEnv, ProvisionPracticeInput, ProvisionResult } from '../../src/provisioning';
+import type { MedplumProjectEnv, ProvisionOptions, ProvisionPracticeInput, ProvisionResult } from '../../src/provisioning';
 import { LIVE, clientLogin, statusOf, superAdminClient } from './live-helpers';
 
 const SD = 'https://practiceai.example/fhir/StructureDefinition';
 const SID = 'https://practiceai.example/fhir/sid';
 const RUN = randomUUID().slice(0, 8);
+/** Logins for people and the AI service client: off by default, on in these tests. */
+const FULL: ProvisionOptions = { personMemberships: true, aiServiceClient: true };
 
 function practice(label: string, npiPrefix: string): ProvisionPracticeInput {
   return {
@@ -64,9 +66,9 @@ describe.skipIf(!LIVE)('provisioning (live server)', () => {
 
   beforeAll(async () => {
     admin = await superAdminClient();
-    a1 = await provisionPractice(admin, inputA);
-    a2 = await provisionPractice(admin, inputA);
-    b = await provisionPractice(admin, inputB);
+    a1 = await provisionPractice(admin, inputA, FULL);
+    a2 = await provisionPractice(admin, inputA, FULL);
+    b = await provisionPractice(admin, inputB, FULL);
     const eA = entryOf(a1, true);
     const eB = entryOf(b, true);
     clientA = await clientLogin(eA.clientId, eA.clientSecret);

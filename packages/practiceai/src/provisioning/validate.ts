@@ -42,20 +42,23 @@ export function isUuid(value: string): boolean {
   return UUID.test(value);
 }
 
-/** Validate and normalize (trim, lowercase e-mails, UUID lowercase). Throws ProvisioningInputError. */
-export function normalizeProvisionInput(input: ProvisionPracticeInput): ProvisionPracticeInput {
+/**
+ * Validate and normalize (trim, lowercase e-mails, UUID lowercase). Throws ProvisioningInputError.
+ * `personMemberships`: people get Medplum logins, so the practice admin's e-mail is required.
+ */
+export function normalizeProvisionInput(input: ProvisionPracticeInput, options: { personMemberships?: boolean } = {}): ProvisionPracticeInput {
   const problems: string[] = [];
   const practiceName = input.practiceName?.trim() ?? '';
   if (!practiceName) problems.push('practiceName is required');
   if (practiceName.length > 200) problems.push('practiceName is too long');
   const organizationId = input.organizationId?.trim().toLowerCase() ?? '';
   if (!isUuid(organizationId)) problems.push('organizationId must be the billing organization UUID');
-  const adminEmail = input.adminEmail?.trim().toLowerCase() ?? '';
-  if (!EMAIL.test(adminEmail)) problems.push('adminEmail must be an e-mail address');
+  const adminEmail = input.adminEmail?.trim().toLowerCase();
+  if (adminEmail === undefined ? options.personMemberships : !EMAIL.test(adminEmail)) problems.push('adminEmail must be an e-mail address');
   if (input.groupNpi !== undefined && !isValidNpi(input.groupNpi)) problems.push('groupNpi is not a valid NPI');
   if (input.taxonomy !== undefined && !TAXONOMY.test(input.taxonomy)) problems.push('taxonomy must be a NUCC taxonomy code');
   const seenNpi = new Set<string>();
-  const seenEmail = new Set<string>([adminEmail]);
+  const seenEmail = new Set<string>(adminEmail ? [adminEmail] : []);
   const providers = (input.providers ?? []).map((p, i) => {
     const npi = p.npi?.trim() ?? '';
     if (!isValidNpi(npi)) problems.push(`providers[${i}].npi is not a valid NPI`);
@@ -87,7 +90,7 @@ export function normalizeProvisionInput(input: ProvisionPracticeInput): Provisio
   return {
     practiceName,
     organizationId,
-    adminEmail,
+    ...(adminEmail ? { adminEmail } : {}),
     adminFirstName: input.adminFirstName?.trim() || 'Practice',
     adminLastName: input.adminLastName?.trim() || 'Admin',
     providers,
