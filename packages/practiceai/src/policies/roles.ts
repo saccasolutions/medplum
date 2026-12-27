@@ -8,6 +8,8 @@
 //  - Every writable entry of a lockable clinical type carries the signed-content lock (./lock.ts).
 //  - Binary is create/read only: a Binary referenced by a signed document must never be overwritten.
 //  - Provenance is create/read only, and only for the integration client: who did what cannot be rewritten.
+//  - Medicines, allergies and vital signs (MEDICATION_TYPES, Observation): written by the integration client, read by it and
+//    the provider, closed to everybody else. Closed as whole types: a `criteria` does not hold in chained searches (README).
 //  - Memberships using these policies must have `admin: false`. Project admins can $expunge any resource
 //    in the project and rewrite ProjectMembership.accessPolicy, which bypasses AccessPolicies entirely
 //    (see README "Who bypasses AccessPolicy").
@@ -39,14 +41,17 @@ export const CLINICAL_NOTE_TYPES: LockableResourceType[] = [
   'Composition',
 ];
 
+/** What the billing roles, the practice admin and the AI service read of them. Observation holds height and weight (billing ERX-REQ-30). */
+export const CHART_READ_TYPES = CLINICAL_NOTE_TYPES.filter((t) => t !== 'Observation');
+
 /** Other clinical context readable by clinical/billing roles (not locked, not writable by non-providers). */
-export const CLINICAL_CONTEXT_TYPES = [
-  'AllergyIntolerance',
-  'CarePlan',
-  'Goal',
-  'ServiceRequest',
-  'MedicationStatement',
-];
+export const CLINICAL_CONTEXT_TYPES = ['CarePlan', 'Goal', 'ServiceRequest'];
+
+/**
+ * The medication list, the allergies and the prescriptions (billing ERX-REQ-30). Not lockable, here and in the server guard: the
+ * list and a prescription's status go on changing after a note is signed.
+ */
+export const MEDICATION_TYPES = ['MedicationStatement', 'AllergyIntolerance', 'MedicationRequest'];
 
 export const DEMOGRAPHIC_TYPES = ['Patient', 'RelatedPerson'];
 export const SCHEDULING_TYPES = ['Appointment', 'Schedule', 'Slot'];
@@ -88,6 +93,13 @@ const COVERAGE_BENEFICIARY_IMMUTABLE =
 /** AI may only create / edit Claim drafts, never submit or change a non-draft claim. */
 const CLAIM_DRAFT_ONLY = ["%after.status = 'draft'", "%before.exists().not() or %before.status = 'draft'"];
 
+/** A vital sign outside a visit (the app's height and weight): the provider reads it, only the integration client writes it. */
+const VITAL_SIGN_OUTSIDE_VISIT = "encounter.exists().not() and category.coding.where(code = 'vital-signs').exists()";
+const NO_VITAL_SIGN_OUTSIDE_VISIT = [
+  `%after.where(${VITAL_SIGN_OUTSIDE_VISIT}).exists().not()`,
+  `%before.exists().not() or %before.where(${VITAL_SIGN_OUTSIDE_VISIT}).exists().not()`,
+];
+
 // ---------------------------------------------------------------- role resource lists
 
 function providerResources(): AccessPolicyResource[] {
@@ -98,7 +110,7 @@ function providerResources(): AccessPolicyResource[] {
     ro('Encounter'),
     lockedEntry('Condition'),
     lockedEntry('Procedure'),
-    lockedEntry('Observation'),
+    lockedEntry('Observation', { extraConstraints: NO_VITAL_SIGN_OUTSIDE_VISIT }),
     lockedEntry('ClinicalImpression'),
     lockedEntry('QuestionnaireResponse', { criteria: 'QuestionnaireResponse?author=%profile' }),
     ro('QuestionnaireResponse'),
@@ -108,6 +120,7 @@ function providerResources(): AccessPolicyResource[] {
     lockedEntry('Composition', { criteria: 'Composition?author=%profile' }),
     ro('Composition'),
     ...CLINICAL_CONTEXT_TYPES.map((t) => rw(t)),
+    ...MEDICATION_TYPES.map((t) => ro(t)),
     ...DEMOGRAPHIC_TYPES.map((t) => ro(t)),
     ro('Coverage'),
     ...SCHEDULING_TYPES.map((t) => ro(t)),
@@ -143,7 +156,7 @@ function frontOfficeResources(): AccessPolicyResource[] {
 function billerResources(): AccessPolicyResource[] {
   return [
     // Clinical: read only (cannot alter signed documentation, plan §6.1).
-    ...CLINICAL_NOTE_TYPES.map((t) => ro(t)),
+    ...CHART_READ_TYPES.map((t) => ro(t)),
     ...CLINICAL_CONTEXT_TYPES.map((t) => ro(t)),
     ...DEMOGRAPHIC_TYPES.map((t) => ro(t)),
     rw('Coverage', { writeConstraint: toWriteConstraints([COVERAGE_BENEFICIARY_IMMUTABLE]) }),
@@ -170,7 +183,7 @@ function rcmSupervisorResources(): AccessPolicyResource[] {
 function practiceAdminResources(): AccessPolicyResource[] {
   return [
     // Oversight read of the chart, no clinical edits.
-    ...CLINICAL_NOTE_TYPES.map((t) => ro(t)),
+    ...CHART_READ_TYPES.map((t) => ro(t)),
     ...CLINICAL_CONTEXT_TYPES.map((t) => ro(t)),
     ...DEMOGRAPHIC_TYPES.map((t) => ro(t)),
     ro('Coverage'),
@@ -191,7 +204,7 @@ function practiceAdminResources(): AccessPolicyResource[] {
 function aiServiceResources(): AccessPolicyResource[] {
   return [
     // Read only the resources needed for coding / scrubbing / documentation QA.
-    ...CLINICAL_NOTE_TYPES.map((t) => ro(t)),
+    ...CHART_READ_TYPES.map((t) => ro(t)),
     ro('Patient', { hiddenFields: ['photo', 'telecom', 'contact'] }),
     ro('Coverage'),
     ...DIRECTORY_TYPES.map((t) => ro(t)),
@@ -218,6 +231,7 @@ function integrationResources(): AccessPolicyResource[] {
     ro('Location'),
     rw('Coverage', { writeConstraint: toWriteConstraints([COVERAGE_BENEFICIARY_IMMUTABLE]) }),
     ...CLINICAL_NOTE_TYPES.map((t) => lockedEntry(t)),
+    ...MEDICATION_TYPES.map((t) => rw(t)),
     ...FINANCIAL_TYPES.map((t) => rw(t)),
     ...WORKFLOW_TYPES.map((t) => rw(t)),
     // Booking, check-in and the appointment import. The app has no Schedule or Slot of its own, so those stay read only.
@@ -241,14 +255,15 @@ const RESOURCE_BUILDERS: Record<PracticeRole, () => AccessPolicyResource[]> = {
 };
 
 const ROLE_DESCRIPTIONS: Record<PracticeRole, string> = {
-  provider: 'Document and sign own encounters; author addenda. Signed content is immutable.',
+  provider:
+    'Document and sign own encounters; author addenda. Signed content is immutable. Reads medicines, allergies and vital signs.',
   front_office: 'Patient, coverage and scheduling. No clinical notes.',
   biller: 'Read-only clinical; writes claims, remittances and coverage admin fields.',
   rcm_supervisor: 'Biller permissions plus disposition of AI findings and audit read.',
   practice_admin: 'Practice directory and scheduling; read-only chart; no clinical edits.',
   ai_service: 'Reads permitted resources; writes only Claim drafts, Task, Communication, DetectedIssue.',
   integration:
-    'Billing platform server client. Clinical writes only while unsigned; books and changes appointments; Provenance is added, never changed; no deletes.',
+    'Billing platform server client. Clinical writes only while unsigned; keeps medicines, allergies and vital signs; books and changes appointments; Provenance is added, never changed; no deletes.',
 };
 
 /**

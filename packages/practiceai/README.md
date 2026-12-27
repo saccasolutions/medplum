@@ -194,7 +194,9 @@ Live suites need a super admin client: `MEDPLUM_ADMIN_CLIENT_ID`/`MEDPLUM_ADMIN_
 `.run/dev-client.json` written by `scripts/smoke.ts`. Each run provisions new synthetic projects
 in the dev database (left in place for inspection).
 
-Last results (2026-12-26, this package's library changes, server unchanged): with `MEDPLUM_BASE_URL` 176 passed (16 files);
+Last results (2026-12-27, the e-prescribing policies, server unchanged): with `MEDPLUM_BASE_URL` 189 passed (16 files).
+
+Before (2026-12-26, this package's library changes, server unchanged): with `MEDPLUM_BASE_URL` 176 passed (16 files);
 server guard tests 118 passed (2 files).
 
 Earlier, on the patched dev server (2026-09-29, server guard incl. Binary / logical-reference fixes, freshly
@@ -298,10 +300,12 @@ files stay in the server's binary storage; no practice role can read them.
 2. **Before** the billing app that writes `Provenance` is deployed, provision every existing practice again. That puts the new
    `integration` policy in place; without it every note save, signature, addendum and intake is refused (`403`).
    The same goes for the policy that books: a practice provisioned before it is refused every booking, check-in and
-   appointment import.
+   appointment import. And for e-prescribing (billing ERX-REQ-30), before `ERX_MODE` is switched on: a practice provisioned
+   before it is refused every medicine, allergy and prescription, and its biller, supervisor and practice admin policies
+   still read medicines.
    `cli.ts provision --name "<its name>" --org <its id> --no-content` for each practice: expect `updated
-   access-policy:integration`, everything else `unchanged`, no secret printed. Give the exact current name (another one
-   renames the project).
+   access-policy:integration` (and, for e-prescribing, every other policy but `front_office`), everything else `unchanged`,
+   no secret printed. Give the exact current name (another one renames the project).
 3. Turn off the direct logins of projects made before: **Check Medplum logins**, **Turn off Medplum logins** in the billing
    app, or `deactivatePersonMemberships`.
 4. After an emergency change of the secret, until the billing app ends tokens the way described above: `cli.ts revoke-tokens`.
@@ -424,9 +428,12 @@ Provisioning installs 7 AccessPolicies per practice project: `provider`, `front_
   ClientApplication, Bot, Subscription and ProjectMembership. No role can delete clinical or financial
   resources (the app retires lines as `entered-in-error`). Binary is create/read only. `Provenance` (who did it, billing
   PRV-REQ-27) is create/read only and only for the `integration` client: it can never be changed or deleted.
-- **Biller / RCM supervisor** read the chart but cannot write any clinical type (plan §6.1 "biller
+- **Medicines, allergies, prescriptions, and vital signs outside a visit** (billing ERX-REQ-30): the `integration` client
+  writes them, never deletes them; the provider reads them; every other policy has no access. They stay outside the
+  signed-content lock and the server guard, except an Observation of a visit, which is locked as before.
+- **Biller / RCM supervisor** read the chart (without those) but cannot write any clinical type (plan §6.1 "biller
   cannot alter signed documentation"). **AI service** reads clinical/coverage data (Patient photo,
-  telecom and contact hidden) and writes only `Claim` with `status = 'draft'`, Task, Communication,
+  telecom and contact hidden, no Observation) and writes only `Claim` with `status = 'draft'`, Task, Communication,
   DetectedIssue (plan §4, §6.1). **Front office** has no access to Condition, Procedure,
   QuestionnaireResponse, DocumentReference or Claim. **Provider** writes only encounters where it is a
   participant and notes it authored. **Practice admin** manages the directory, no clinical edits.

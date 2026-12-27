@@ -108,6 +108,28 @@ describe('policy structure', () => {
     });
   });
 
+  test('medicines, allergies, prescriptions: the integration client writes, the provider reads, nobody else', () => {
+    const read = ['read', 'vread', 'search', 'history'];
+    for (const type of ['MedicationStatement', 'AllergyIntolerance', 'MedicationRequest']) {
+      const allowed = Object.entries(policies).flatMap(([role, p]) =>
+        (p.resource ?? []).filter((r) => r.resourceType === type).map((r) => [role, r] as const)
+      );
+      expect(Object.fromEntries(allowed)).toEqual({
+        provider: { resourceType: type, interaction: read },
+        integration: { resourceType: type, interaction: ['create', 'read', 'vread', 'update', 'search', 'history'] },
+      });
+      // Never locked: the list and a prescription's status go on changing after the note is signed.
+      expect(isLockable(type)).toBe(false);
+    }
+  });
+
+  test('Observation (vital signs): the provider and the integration client only', () => {
+    const roles = Object.entries(policies)
+      .filter(([, p]) => p.resource?.some((r) => r.resourceType === 'Observation'))
+      .map(([role]) => role);
+    expect(roles.sort()).toEqual(['integration', 'provider']);
+  });
+
   test('every writable entry of a lockable type carries the lock constraint', () => {
     for (const [role, p] of Object.entries(policies)) {
       for (const r of p.resource ?? []) {
@@ -209,6 +231,34 @@ describe('lock constraints (FHIRPath semantics)', () => {
     expect(writable(integ, proc(), withLockLabel(proc()))).toBe(true); // applying the label at signing
     expect(writable(integ, withLockLabel(proc()), proc())).toBe(false); // removing it
     expect(writable(integ, withLockLabel(proc()), withLockLabel(proc({ note: [{ text: 'x' }] })))).toBe(false);
+  });
+
+  test('vital signs outside a visit: written by the integration client, not by the provider', () => {
+    const obs = (x: object = {}): any => ({
+      resourceType: 'Observation',
+      id: 'o',
+      status: 'final',
+      code: { text: 'Body weight' },
+      subject: { reference: 'Patient/p1' },
+      ...x,
+    });
+    const vital = { category: [{ coding: [{ code: 'laboratory' }, { code: 'vital-signs' }] }] };
+    const visit = { encounter: { reference: 'Encounter/draft' } };
+    const both = [policies.integration, policies.provider];
+    // [before, after] and who may write it.
+    expect(both.map((p) => writable(p, undefined, obs(vital)))).toEqual([true, false]);
+    expect(both.map((p) => writable(p, obs(vital), obs({ ...vital, status: 'entered-in-error' })))).toEqual([true, false]);
+    expect(both.map((p) => writable(p, obs(vital), obs()))).toEqual([true, false]); // nor hides it by dropping the category
+    expect(both.map((p) => writable(p, obs(), obs(vital)))).toEqual([true, false]);
+    // As before: an Observation of a visit, and one that is no vital sign.
+    expect(both.map((p) => writable(p, undefined, obs({ ...vital, ...visit })))).toEqual([true, true]);
+    expect(both.map((p) => writable(p, undefined, obs()))).toEqual([true, true]);
+    expect(both.map((p) => writable(p, obs(visit), obs({ ...visit, valueInteger: 4 })))).toEqual([true, true]);
+    // Nobody moves one into a visit, out of one, to another patient, or changes a labelled one.
+    expect(both.map((p) => writable(p, obs(vital), obs({ ...vital, ...visit })))).toEqual([false, false]);
+    expect(both.map((p) => writable(p, obs({ ...vital, ...visit }), obs(vital)))).toEqual([false, false]);
+    expect(both.map((p) => writable(p, obs(visit), obs({ ...visit, subject: { reference: 'Patient/p2' } })))).toEqual([false, false]);
+    expect(both.map((p) => writable(p, withLockLabel(obs(visit)), obs(visit)))).toEqual([false, false]);
   });
 
   test('provider may only write own encounters (criteria)', () => {

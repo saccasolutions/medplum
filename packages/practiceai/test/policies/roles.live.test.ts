@@ -1,9 +1,17 @@
 // Per-role allowed / denied operations against the REAL server (plan §6.1).
 
-import type { Appointment, Claim, Encounter } from '@medplum/fhirtypes';
+import type {
+  AllergyIntolerance,
+  Appointment,
+  Claim,
+  Encounter,
+  MedicationRequest,
+  MedicationStatement,
+  Observation,
+} from '@medplum/fhirtypes';
 import type { Fixture, NoteSet, SignedNote } from './fixture';
 import { addendum, draftEncounter, setupFixture, signNote, writeDraftNote } from './fixture';
-import { LIVE, expectAllowed, expectForbidden, expectStatus } from './harness';
+import { LIVE, expectAllowed, expectForbidden, expectLockDenied, expectStatus } from './harness';
 
 function claim(patientId: string, coverageId: string, status: Claim['status'] = 'draft'): Claim {
   return {
@@ -495,6 +503,207 @@ describe.skipIf(!LIVE)('Role access policies (live server)', () => {
       const kept = await theirs.get(path);
       expectAllowed(kept, 'B still reads it');
       expect(kept.body).toEqual(booked.body);
+    });
+  });
+
+  // Billing ERX-REQ-30: the app writes these as the integration client; no person and no other client changes them.
+  describe('medicines, allergies, prescriptions and vital signs', () => {
+    type Listed = MedicationStatement | AllergyIntolerance | MedicationRequest | Observation;
+    const TYPES = ['MedicationStatement', 'AllergyIntolerance', 'MedicationRequest', 'Observation'] as const;
+    const weight = (subject: string, more: Partial<Observation> = {}): Observation => ({
+      resourceType: 'Observation',
+      status: 'final',
+      category: [
+        {
+          coding: [{ system: 'http://terminology.hl7.org/CodeSystem/observation-category', code: 'vital-signs' }],
+        },
+      ],
+      code: { coding: [{ system: 'http://loinc.org', code: '29463-7' }] },
+      subject: { reference: subject },
+      effectiveDateTime: '2026-09-29',
+      valueQuantity: { value: 47, unit: 'kg' },
+      ...more,
+    });
+    const order = (subject: string, more: Partial<MedicationRequest> = {}): MedicationRequest => ({
+      resourceType: 'MedicationRequest',
+      status: 'active',
+      intent: 'order',
+      medicationCodeableConcept: { text: 'Synthetic med A 50 mg tablet' },
+      subject: { reference: subject },
+      ...more,
+    });
+    const listed = (subject: string): Listed[] => [
+      {
+        resourceType: 'MedicationStatement',
+        status: 'active',
+        medicationCodeableConcept: { text: 'Synthetic med A 50 mg tablet' },
+        subject: { reference: subject },
+      },
+      { resourceType: 'AllergyIntolerance', code: { text: 'Synthetic allergen A' }, patient: { reference: subject } },
+      order(subject),
+      weight(subject),
+    ];
+    const changed = (r: Listed): Listed => {
+      if (r.resourceType === 'AllergyIntolerance') {
+        return { ...r, criticality: 'high' };
+      }
+      return r.resourceType === 'MedicationRequest'
+        ? { ...r, status: 'completed' }
+        : { ...r, status: 'entered-in-error' };
+    };
+    const byPatient = (type: string, patient: string): string => `${type}?patient=${patient}`;
+
+    let subject: string;
+    let rows: (Listed & { id: string })[];
+
+    beforeAll(async () => {
+      subject = `Patient/${patientId}`;
+      rows = [];
+      for (const resource of listed(subject)) {
+        const made = await fx.a.actors.integration.create(resource);
+        expectStatus(made, 201, `create ${resource.resourceType}`);
+        rows.push(made.body);
+      }
+    });
+
+    test('the integration client reads, searches, changes and keeps the history; it never deletes', async () => {
+      const { integration } = fx.a.actors;
+      for (const row of rows) {
+        const path = `${row.resourceType}/${row.id}`;
+        expectStatus(await integration.get(path), 200, `read ${path}`);
+        const found = await integration.get(byPatient(row.resourceType, subject));
+        expectStatus(found, 200, `search ${row.resourceType}`);
+        expect(found.body.entry.map((e: any) => e.resource.id)).toContain(row.id);
+
+        expectStatus(await integration.update(changed(row)), 200, `PUT ${path}`);
+        const patched = await integration.patch(path, [
+          { op: 'add', path: '/note', value: [{ text: 'Synthetic comment' }] },
+        ]);
+        expectStatus(patched, 200, `PATCH ${path}`);
+        const inBundle = await integration.transaction([
+          { request: { method: 'PUT', url: path }, resource: { ...patched.body, note: [{ text: 'Synthetic two' }] } },
+        ]);
+        expect(inBundle.body.entry[0].response.status, `PUT ${path} in a transaction`).toBe('200');
+
+        expect((await integration.get(`${path}/_history`)).body.entry, `history of ${path}`).toHaveLength(4);
+        expectStatus(await integration.get(`${path}/_history/${row.meta?.versionId}`), 200, `first version of ${path}`);
+
+        expectForbidden(await integration.delete(path), `DELETE ${path}`);
+        const deleteInBundle = await integration.transaction([{ request: { method: 'DELETE', url: path } }]);
+        expect(deleteInBundle.body.entry?.[0]?.response?.status ?? String(deleteInBundle.status)).toBe('403');
+        expectStatus(await integration.get(path), 200, `${path} is still there`);
+      }
+    });
+
+    test('a prescription changes after the note it was written in is signed', async () => {
+      const { integration } = fx.a.actors;
+      const note = await writeDraftNote(integration, subject, pRef);
+      const made = await integration.create(
+        order(subject, { encounter: { reference: `Encounter/${note.encounter.id}` } })
+      );
+      expectStatus(made, 201, 'prescribe from the note');
+      await signNote(integration, note, pRef, { lockChildren: true });
+      expectStatus(await integration.update({ ...made.body, status: 'cancelled' }), 200, 'cancel it after signing');
+    });
+
+    test('the provider reads all of it and writes none', async () => {
+      const { provider } = fx.a.actors;
+      for (const row of rows) {
+        const path = `${row.resourceType}/${row.id}`;
+        const now = await provider.get(path);
+        expectStatus(now, 200, `read ${path}`);
+        expectStatus(await provider.get(`${path}/_history`), 200, `history of ${path}`);
+        const found = await provider.get(byPatient(row.resourceType, subject));
+        expect(found.body.entry.map((e: any) => e.resource.id)).toContain(row.id);
+        const { id: _id, meta: _meta, ...copy } = row;
+        expectForbidden(await provider.create(copy), `create ${row.resourceType}`);
+        expectForbidden(await provider.update({ ...now.body, note: [{ text: 'Changed' }] }), `PUT ${path}`);
+        expectForbidden(await provider.patch(path, [{ op: 'remove', path: '/note' }]), `PATCH ${path}`);
+        expectForbidden(await provider.delete(path), `DELETE ${path}`);
+      }
+      const vital = rows.find((r) => r.resourceType === 'Observation') as Observation & { id: string };
+      expectForbidden(
+        await provider.patch(`Observation/${vital.id}`, [{ op: 'remove', path: '/category' }]),
+        'make a vital sign an ordinary Observation'
+      );
+    });
+
+    test('front office, billing, the practice admin and the AI service get nothing, by any way in', async () => {
+      const { integration: _integration, provider: _provider, provider2: _provider2, ...others } = fx.a.actors;
+      expect(Object.keys(others).sort()).toEqual([
+        'ai_service',
+        'biller',
+        'front_office',
+        'practice_admin',
+        'rcm_supervisor',
+      ]);
+      for (const [name, actor] of Object.entries(others)) {
+        for (const row of rows) {
+          const type = row.resourceType;
+          const path = `${type}/${row.id}`;
+          const link = type === 'AllergyIntolerance' ? 'patient' : 'subject';
+          for (const q of [
+            path,
+            `${path}/_history`,
+            `${path}/_history/${row.meta?.versionId}`,
+            byPatient(type, subject),
+            `Patient?_id=${patientId}&_revinclude=${type}:${link}`,
+            `Patient?_id=${patientId}&_has:${type}:${link}:_id=${row.id}`,
+          ]) {
+            expectForbidden(await actor.get(q), `${name} GET ${q}`);
+          }
+          const { id: _id, meta: _meta, ...copy } = row;
+          expectForbidden(await actor.create(copy), `${name} creates ${type}`);
+          expectForbidden(await actor.update(changed(row)), `${name} PUT ${path}`);
+          expectForbidden(await actor.delete(path), `${name} DELETE ${path}`);
+          const graph = await actor.request('POST', '$graphql', { query: `{ ${type}(id: "${row.id}") { id } }` });
+          expect(graph.body.data?.[type]?.id, `${name} GraphQL ${type}`).toBeUndefined();
+          expect(JSON.stringify(graph.body), `${name} GraphQL ${type}`).toContain('Forbidden');
+        }
+        // A weight can be guessed by asking which patients have more than so much: refused as well.
+        const guess = `Patient?_id=${patientId}&_has:Observation:subject:value-quantity=gt40`;
+        expectForbidden(await actor.get(guess), `${name} GET ${guess}`);
+        const everything = await actor.get(`Patient/${patientId}/$everything?_count=1000`);
+        expectAllowed(everything, `${name} $everything`);
+        const seen = new Set((everything.body.entry ?? []).map((e: any) => e.resource.resourceType));
+        expect(
+          TYPES.filter((t) => seen.has(t)),
+          `${name} $everything`
+        ).toEqual([]);
+      }
+    });
+
+    test('an Observation of a visit is written and locked as before', async () => {
+      const { integration, provider } = fx.a.actors;
+      for (const actor of [integration, provider]) {
+        const note = await writeDraftNote(integration, subject, pRef);
+        const visit = { encounter: { reference: `Encounter/${note.encounter.id}` } };
+        const made = await actor.create(weight(subject, visit));
+        expectStatus(made, 201, `${actor.name} writes one in an open visit`);
+        const edited = await actor.update({ ...made.body, valueQuantity: { value: 48, unit: 'kg' } });
+        expectStatus(edited, 200, `${actor.name} edits it`);
+        await signNote(integration, note, pRef);
+        const locked = 'encounter-signed';
+        expectLockDenied(await actor.create(weight(subject, visit)), locked, `${actor.name} adds one after signing`);
+        const late = { ...edited.body, valueQuantity: { value: 60, unit: 'kg' } };
+        expectLockDenied(await actor.update(late), locked, `${actor.name} edits it after signing`);
+        const { encounter: _encounter, ...taken } = late;
+        expectForbidden(await actor.update(taken), `${actor.name} takes it out of the visit`);
+        const loose = rows.find((r) => r.resourceType === 'Observation') as Observation & { id: string };
+        expectForbidden(await actor.update({ ...loose, ...visit }), `${actor.name} moves one into the visit`);
+      }
+    });
+
+    test("another practice's are out of reach", async () => {
+      const theirs = fx.b.actors.integration;
+      for (const row of rows) {
+        const path = `${row.resourceType}/${row.id}`;
+        expectStatus(await theirs.get(path), 404, `B reads ${path}`);
+        expectStatus(await theirs.get(`${path}/_history`), 404, `B reads the history of ${path}`);
+        const found = await theirs.get(`${row.resourceType}?_id=${row.id}`);
+        expect(found.body.entry ?? [], `B searches ${path}`).toHaveLength(0);
+        expectStatus(await theirs.update(changed(row)), [403, 404], `B changes ${path}`);
+      }
     });
   });
 });
